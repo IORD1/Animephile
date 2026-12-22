@@ -1,17 +1,13 @@
 import Link from 'next/link';
 import SectionHeader from '../ui/SectionHeader';
 import PosterPlaceholder from '../ui/PosterPlaceholder';
+import FollowButton from '../ui/FollowButton';
 import { getPosterUrl } from '@/lib/anime-utils';
+import { formatCount, shortStatus, truncate } from '@/lib/format';
 
-function summary(text, n = 240) {
-  if (!text) return '';
-  return text.length > n ? `${text.slice(0, n).trim()}…` : text;
-}
-
+// `items` is null while the feed is loading, [] if it came back empty.
 export default function TopRated({
   items,
-  isFollowing,
-  onFollow,
   idx = '02',
   kicker = 'THE LEADERBOARD',
   title = 'TOP RATED',
@@ -19,13 +15,12 @@ export default function TopRated({
   action = 'SEE ALL',
   actionHref = '/top',
 }) {
-  if (!items || items.length === 0) return null;
-  const featured = items[0];
-  const rest = items.slice(1, 5);
-  const followedFeatured = isFollowing(featured.mal_id);
+  if (items && items.length === 0) return null;
+  const featured = items?.[0];
+  const rest = items ? items.slice(1, 5) : [];
 
   return (
-    <div style={{ padding: 'clamp(24px, 5vw, 40px) clamp(16px, 4vw, 28px)', borderBottom: '2.5px solid var(--ink)' }}>
+    <section className="page-section section-ruled">
       <SectionHeader
         idx={idx}
         kicker={kicker}
@@ -35,157 +30,76 @@ export default function TopRated({
         actionHref={actionHref}
       />
 
-      <div className="grid-2-stack-sm" style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: 28 }}>
-        <Link
-          href={`/anime/${featured.mal_id}`}
-          className="shadow-hard top-rated-feat-sm"
-          style={{
-            background: 'var(--paper-2)',
-            border: '1.5px solid var(--ink)',
-            padding: 18,
-            display: 'flex',
-            gap: 18,
-            color: 'inherit',
-            textDecoration: 'none',
-          }}
-        >
-          <div className="top-rated-feat-poster" style={{ width: 200, height: 280, flexShrink: 0 }}>
-            <PosterPlaceholder
-              title={(featured.title_english || featured.title || '').split(':')[0]}
-              jp={(featured.title_japanese || '').slice(0, 1)}
-              w={200}
-              h={280}
-              variant="halftone"
-              imageUrl={getPosterUrl(featured)}
-            />
-          </div>
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
-              <div
-                className="display"
-                style={{ fontSize: 'clamp(56px, 14vw, 96px)', color: 'var(--vermilion)', lineHeight: 0.8 }}
-              >
-                01
-              </div>
-              <div className="idx">RANK · BY USER SCORE</div>
+      {!items ? (
+        <div className="skeleton toprated-skeleton" aria-hidden="true" />
+      ) : (
+        <div className="toprated-grid">
+          <Link href={`/anime/${featured.mal_id}`} className="toprated-feat shadow-hard lift reveal">
+            <div className="toprated-feat-poster">
+              <PosterPlaceholder
+                title={(featured.title_english || featured.title || '').split(':')[0]}
+                jp={(featured.title_japanese || '').slice(0, 1)}
+                variant="halftone"
+                imageUrl={getPosterUrl(featured)}
+                alt=""
+              />
             </div>
-            <div className="display" style={{ fontSize: 'clamp(22px, 5vw, 30px)', marginTop: 14, lineHeight: 0.95 }}>
-              {featured.title_english || featured.title}
-            </div>
-            {featured.title_japanese && (
-              <div className="jp" style={{ fontSize: 16, color: 'var(--muted)', marginTop: 4 }}>
-                {featured.title_japanese}
+            <div className="toprated-feat-head">
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap' }}>
+                <div className="display toprated-feat-rank">01</div>
+                <div className="idx">RANK · BY USER SCORE</div>
               </div>
-            )}
-            <p style={{ fontSize: 13, lineHeight: 1.5, marginTop: 14, color: 'var(--ink-2)' }}>
-              {summary(featured.synopsis, 320)}
-            </p>
-            <div
-              style={{
-                display: 'flex',
-                gap: 18,
-                marginTop: 'auto',
-                alignItems: 'flex-end',
-                justifyContent: 'space-between',
-              }}
-            >
+              <div className="display toprated-feat-title">
+                {featured.title_english || featured.title}
+              </div>
+              {featured.title_japanese && (
+                <div className="jp" lang="ja" style={{ fontSize: 16, color: 'var(--muted)', marginTop: 4 }}>
+                  {featured.title_japanese}
+                </div>
+              )}
+            </div>
+            <p className="toprated-feat-synopsis">{truncate(featured.synopsis, 360)}</p>
+            <div className="toprated-feat-foot">
               <div>
-                <div className="display" style={{ fontSize: 38, color: 'var(--ink)' }}>
+                <div className="display" style={{ fontSize: 38 }}>
                   {featured.score?.toFixed(2) ?? '—'}
                   <span style={{ fontSize: 16, color: 'var(--muted)' }}>/10</span>
                 </div>
-                <div className="idx">
-                  {featured.members ? `${(featured.members / 1000).toFixed(1)}K MEMBERS · ` : ''}
-                  {featured.episodes ?? '—'} EPS · {featured.status || 'STATUS UNKNOWN'}
+                <div className="idx" style={{ marginTop: 4 }}>
+                  {featured.members ? `${formatCount(featured.members)} MEMBERS · ` : ''}
+                  {featured.episodes ?? '—'} EPS · {shortStatus(featured.status)}
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (!followedFeatured) onFollow(featured);
-                }}
-                disabled={followedFeatured}
-              >
-                {followedFeatured ? '✓ FOLLOWING' : '+ FOLLOW'}
-              </button>
+              <FollowButton
+                malId={featured.mal_id}
+                title={featured.title}
+                item={featured}
+                size="md"
+                primary
+              />
             </div>
-          </div>
-        </Link>
+          </Link>
 
-        <div style={{ border: '1.5px solid var(--ink)', background: 'var(--paper)' }}>
-            {rest.map((s, i) => {
-            const rank = String(i + 2).padStart(2, '0');
-            const followed = isFollowing(s.mal_id);
-            const followers = s.members ? `${(s.members / 1000).toFixed(1)}K MEMBERS` : '';
-            return (
-              <Link
-                key={s.mal_id}
-                href={`/anime/${s.mal_id}`}
-                className="top-rated-list-row-sm"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  padding: '16px 18px',
-                  borderBottom: i < rest.length - 1 ? '1.5px solid var(--ink)' : 'none',
-                  gap: 16,
-                  color: 'inherit',
-                  textDecoration: 'none',
-                }}
-              >
-                <div className="top-rated-list-row-sm top-row-main" style={{ display: 'contents' }}>
-                  <div className="display" style={{ fontSize: 'clamp(26px, 6vw, 36px)', color: 'var(--vermilion)', minWidth: 'clamp(36px, 8vw, 56px)' }}>
-                    {rank}
-                  </div>
-                  <div style={{ width: 50, height: 70, flexShrink: 0 }}>
-                    <PosterPlaceholder
-                      title=""
-                      w={50}
-                      h={70}
-                      variant="stripes-loose"
-                      imageUrl={getPosterUrl(s)}
-                    />
-                  </div>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div
-                      style={{
-                        fontWeight: 700,
-                        fontSize: 14,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {s.title_english || s.title}
-                    </div>
-                    {followers && <div className="idx" style={{ marginTop: 4 }}>{followers}</div>}
-                  </div>
-                  <div className="display top-rated-row-score" style={{ fontSize: 22 }}>
-                    {s.score?.toFixed(2) ?? '—'}
-                  </div>
-                  <div className="top-rated-row-actions" style={{ display: 'flex' }}>
-                    <button
-                      type="button"
-                      className={`btn ${followed ? 'btn-primary' : ''}`}
-                      style={{ padding: '6px 10px', fontSize: 10 }}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (!followed) onFollow(s);
-                      }}
-                      disabled={followed}
-                    >
-                      {followed ? '✓' : '+ FOLLOW'}
-                    </button>
-                  </div>
+          <div className="toprated-list reveal" style={{ '--i': 1 }}>
+            {rest.map((s, i) => (
+              <Link key={s.mal_id} href={`/anime/${s.mal_id}`} className="toprated-row row-link">
+                <div className="display toprated-row-rank">{String(i + 2).padStart(2, '0')}</div>
+                <div className="toprated-row-poster">
+                  <PosterPlaceholder variant="stripes-loose" imageUrl={getPosterUrl(s)} alt="" />
                 </div>
+                <div className="toprated-row-body">
+                  <div className="toprated-row-title">{s.title_english || s.title}</div>
+                  {s.members ? (
+                    <div className="idx" style={{ marginTop: 4 }}>{formatCount(s.members)} MEMBERS</div>
+                  ) : null}
+                </div>
+                <div className="display toprated-row-score">{s.score?.toFixed(2) ?? '—'}</div>
+                <FollowButton malId={s.mal_id} title={s.title} item={s} size="xs" compact />
               </Link>
-            );
-          })}
+            ))}
+          </div>
         </div>
-      </div>
-    </div>
+      )}
+    </section>
   );
 }

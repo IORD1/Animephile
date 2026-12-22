@@ -1,12 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/router';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Head from 'next/head';
 import Link from 'next/link';
+import { useRouter } from 'next/router';
 import TopNav from '@/components/ui/TopNav';
 import SectionHeader from '@/components/ui/SectionHeader';
 import PosterPlaceholder from '@/components/ui/PosterPlaceholder';
-import { useAuth } from '@/lib/AuthContext';
+import FollowButton from '@/components/ui/FollowButton';
+import Loading from '@/components/ui/Loading';
+import { useRequireAuth } from '@/lib/useRequireAuth';
 import { useSubscriptions } from '@/lib/useSubscriptions';
 import { nextBroadcast, diffParts, pad2, approxAiredEpisode } from '@/lib/anime-time';
+import { getJson, shortStatus } from '@/lib/format';
+
+const SYNOPSIS_LIMIT = 360;
 
 function formatDateInTz(date, tz) {
   if (!date) return '—';
@@ -34,83 +40,102 @@ function formatTimeInTz(date, tz, label) {
 }
 
 function formatEpDate(epAired) {
-  if (!epAired) return '—';
+  if (!epAired) return 'AIR DATE UNKNOWN';
   const d = new Date(epAired);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleDateString('en-US', {
-    weekday: 'short', month: 'short', day: '2-digit',
-  }).toUpperCase();
+  if (Number.isNaN(d.getTime())) return 'AIR DATE UNKNOWN';
+  return d
+    .toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' })
+    .toUpperCase();
 }
 
-function useCountdown(target) {
-  const [now, setNow] = useState(() => new Date());
+function cleanSynopsis(text) {
+  return (text || '').replace(/\s*\[Written by MAL Rewrite\]\s*$/i, '').trim();
+}
+
+// Ticks once a second on its own, so the rest of the page doesn't re-render.
+function Countdown({ target, onElapsed }) {
+  const [now, setNow] = useState(() => Date.now());
+
   useEffect(() => {
-    if (!target) return;
-    const id = setInterval(() => setNow(new Date()), 1000);
+    const id = setInterval(() => {
+      const t = Date.now();
+      setNow(t);
+      if (t >= target.getTime()) onElapsed();
+    }, 1000);
     return () => clearInterval(id);
-  }, [target]);
-  return target ? diffParts(target, now) : null;
+  }, [target, onElapsed]);
+
+  const parts = diffParts(target, new Date(now));
+  const cells = [
+    { v: pad2(parts.days), l: 'DAYS' },
+    { v: pad2(parts.hours), l: 'HRS' },
+    { v: pad2(parts.mins), l: 'MIN' },
+    { v: pad2(parts.secs), l: 'SEC' },
+  ];
+  return (
+    <div className="countdown" role="timer" aria-label="Time until the next episode">
+      {cells.map((t) => (
+        <div key={t.l} className="countdown-cell">
+          <div className="display">{t.v}</div>
+          <div className="idx" style={{ fontSize: 8, marginTop: 2 }}>{t.l}</div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 export default function AnimeDetailPage() {
   const router = useRouter();
   const { malId } = router.query;
-  const { user, loading, logout } = useAuth();
-  const { follow } = useSubscriptions();
+  const { user, logout, ready } = useRequireAuth();
+  const { isFollowing } = useSubscriptions();
 
   const [anime, setAnime] = useState(null);
   const [error, setError] = useState(null);
-  const [episodes, setEpisodes] = useState(null);
+  const [episodeData, setEpisodeData] = useState(null);
   const [characters, setCharacters] = useState(null);
-  const [following, setFollowing] = useState(false);
-  const [followMessage, setFollowMessage] = useState(null);
-  const [isSubscribed, setIsSubscribed] = useState(false);
+  const [showFullSynopsis, setShowFullSynopsis] = useState(false);
+  const [broadcastEpoch, setBroadcastEpoch] = useState(0);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
-    if (loading) return;
-    if (!user) {
-      router.replace('/');
-      return;
-    }
-    if (!malId) return;
+    if (!ready || !malId) return undefined;
 
     let cancelled = false;
     setAnime(null);
-    setEpisodes(null);
+    setEpisodeData(null);
     setCharacters(null);
     setError(null);
+    setShowFullSynopsis(false);
 
-    fetch(`/api/anime/${encodeURIComponent(malId)}`)
-      .then(async (r) => {
-        const d = await r.json();
-        if (!r.ok) throw new Error(d.message || `status ${r.status}`);
-        return d;
-      })
-      .then((d) => { if (!cancelled) setAnime(d.anime); })
-      .catch((err) => { if (!cancelled) setError(err.message || 'Failed to load anime'); });
+    const id = encodeURIComponent(malId);
 
-    fetch(`/api/anime/${encodeURIComponent(malId)}/episodes`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (!cancelled && d) setEpisodes(d.episodes || []); })
-      .catch(() => {});
-
-    fetch(`/api/anime/${encodeURIComponent(malId)}/characters`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (!cancelled && d) setCharacters(d.characters || []); })
-      .catch(() => {});
-
-    const numericMalId = parseInt(malId, 10);
-    fetch(`/api/subscriptions?firebaseUid=${encodeURIComponent(user.uid)}`)
-      .then((r) => (r.ok ? r.json() : null))
+    getJson(`/api/anime/${id}`)
       .then((d) => {
-        if (cancelled || !d) return;
-        const subs = d.subscriptions || [];
-        setIsSubscribed(subs.some((s) => s.malId === numericMalId));
+        if (cancelled) return;
+        if (!d?.anime) throw new Error('missing anime');
+        setAnime(d.anime);
       })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(
+          err.status === 404 || err.status === 400
+            ? { title: 'NOT FOUND', body: "We couldn't find that anime. It may have been removed or the link is wrong." }
+            : { title: 'SOMETHING WENT WRONG', body: "We couldn't load this anime right now. Please try again in a moment.", retry: true },
+        );
+      });
+
+    // Episodes and cast are extras: the page still works if either is missing.
+    getJson(`/api/anime/${id}/episodes`)
+      .then((d) => { if (!cancelled) setEpisodeData({ list: d.episodes || [], total: d.total }); })
+      .catch(() => {});
+
+    getJson(`/api/anime/${id}/characters`)
+      .then((d) => { if (!cancelled) setCharacters(d.characters || []); })
       .catch(() => {});
 
     return () => { cancelled = true; };
-  }, [malId, user, loading, router]);
+  }, [malId, ready, reloadKey]);
 
   const broadcast = anime?.broadcast || {};
   const broadcastDay = broadcast.day;
@@ -119,184 +144,162 @@ export default function AnimeDetailPage() {
   const tz = broadcastTimezone || 'Asia/Tokyo';
   const tzLabel = tz === 'Asia/Tokyo' ? 'JST' : tz.split('/').pop().toUpperCase();
 
-  const nextDate = useMemo(
-    () => nextBroadcast({ day: broadcastDay, time: broadcastTime, timezone: broadcastTimezone }),
-    [broadcastDay, broadcastTime, broadcastTimezone],
-  );
-  const countdown = useCountdown(nextDate);
+  const statusText = (anime?.status || '').toLowerCase();
+  const isAiring = !!anime && (anime.airing || statusText.includes('currently'));
+  const isUpcoming = statusText.includes('not yet');
 
-  const airedCount = Array.isArray(episodes) ? episodes.length : null;
+  // Only a show that is on air has a "next episode". broadcastEpoch bumps
+  // when the slot passes so the countdown rolls over to next week's.
+  const nextDate = useMemo(
+    () => (isAiring ? nextBroadcast({ day: broadcastDay, time: broadcastTime, timezone: broadcastTimezone }) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isAiring, broadcastDay, broadcastTime, broadcastTimezone, broadcastEpoch],
+  );
+  const rollOver = useCallback(() => setBroadcastEpoch((n) => n + 1), []);
+
+  const episodes = episodeData?.list || null;
+  const airedCount = episodeData
+    ? (typeof episodeData.total === 'number' ? episodeData.total : episodeData.list.length)
+    : null;
 
   const episodesLabel = useMemo(() => {
     const total = anime?.episodes;
     if (typeof total === 'number' && total > 0) {
-      if (airedCount != null && airedCount < total) return `${airedCount} / ${total}`;
+      if (airedCount != null && airedCount > 0 && airedCount < total) return `${airedCount} / ${total}`;
       return String(total);
     }
     if (airedCount != null && airedCount > 0) return String(airedCount);
-    const approx = approxAiredEpisode(anime?.rawJikan);
-    if (approx) return String(approx);
-    return '—';
-  }, [anime?.episodes, anime?.rawJikan, airedCount]);
+    const approx = isAiring ? approxAiredEpisode(anime?.rawJikan) : null;
+    return approx ? String(approx) : '—';
+  }, [anime?.episodes, anime?.rawJikan, airedCount, isAiring]);
 
   const upcomingEpisodeNumber = useMemo(() => {
-    if (airedCount != null) return airedCount + 1;
-    const approx = approxAiredEpisode(anime?.rawJikan);
-    if (approx) return approx + 1;
+    if (!nextDate) return null;
     const total = anime?.episodes;
-    if (typeof total === 'number' && total > 0) return total + 1;
-    return null;
-  }, [anime?.episodes, anime?.rawJikan, airedCount]);
+    let next = null;
+    if (airedCount != null && airedCount > 0) next = airedCount + 1;
+    else {
+      const approx = approxAiredEpisode(anime?.rawJikan);
+      if (approx) next = approx + 1;
+    }
+    // Past the planned run: the finale has aired, nothing is "coming up".
+    if (next != null && typeof total === 'number' && total > 0 && next > total) return null;
+    return next;
+  }, [anime?.episodes, anime?.rawJikan, airedCount, nextDate]);
 
   const recentAired = useMemo(() => {
     if (!Array.isArray(episodes)) return [];
     return [...episodes].sort((a, b) => (b.mal_id || 0) - (a.mal_id || 0)).slice(0, 5);
   }, [episodes]);
 
-  const mainCharacters = useMemo(() => {
+  const cast = useMemo(() => {
     if (!Array.isArray(characters)) return [];
-    return characters
-      .filter((c) => c.role === 'Main')
-      .slice(0, 6)
-      .concat(
-        characters
-          .filter((c) => c.role !== 'Main')
-          .slice(0, Math.max(0, 6 - characters.filter((c) => c.role === 'Main').length))
-      );
+    const main = characters.filter((c) => c.role === 'Main');
+    const rest = characters.filter((c) => c.role !== 'Main');
+    return [...main, ...rest].slice(0, 6);
   }, [characters]);
 
-  async function onFollow() {
-    if (!anime) return;
-    setFollowing(true);
-    setFollowMessage(null);
-    try {
-      const result = await follow(anime.malId, anime.title, anime.rawJikan);
-      if (result.added) {
-        setFollowMessage('FOLLOWING — EMAIL ON');
-        setIsSubscribed(true);
-      } else if (result.alreadySubscribed) {
-        setFollowMessage('ALREADY FOLLOWING');
-        setIsSubscribed(true);
-      } else {
-        setFollowMessage('COULD NOT FOLLOW');
-      }
-    } catch {
-      setFollowMessage('COULD NOT FOLLOW');
-    } finally {
-      setFollowing(false);
-    }
-  }
+  if (!ready) return null;
 
-  if (loading || !user) return null;
-
-  if (error) {
+  if (error || !anime) {
     return (
-      <div className="ink-root paper-bg" style={{ minHeight: '100vh' }}>
+      <div className="ink-root paper-bg page-shell">
+        <Head>
+          <title>Animephile</title>
+        </Head>
         <TopNav user={user} logout={logout} />
-        <p className="idx" style={{ padding: 40, textAlign: 'center' }}>{error}</p>
-      </div>
-    );
-  }
-
-  if (!anime) {
-    return (
-      <div className="ink-root paper-bg" style={{ minHeight: '100vh' }}>
-        <TopNav user={user} logout={logout} />
-        <p className="idx" style={{ padding: 40, textAlign: 'center' }}>LOADING…</p>
+        {error ? (
+          <div className="page-section">
+            <div className="empty-state">
+              <div className="display" style={{ fontSize: 24 }}>{error.title}</div>
+              <p>{error.body}</p>
+              <div className="empty-state-actions">
+                {error.retry && (
+                  <button type="button" className="btn btn-sm btn-ink" onClick={() => setReloadKey((k) => k + 1)}>
+                    TRY AGAIN
+                  </button>
+                )}
+                <Link href="/" className="btn btn-sm">← BACK TO DISCOVER</Link>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <Loading />
+        )}
       </div>
     );
   }
 
   const titleEn = anime.titleEnglish || anime.title;
-  const cover = anime.imageUrl;
-  const score = anime.score?.toFixed(2);
+  const isSubscribed = isFollowing(anime.malId);
+  const score = typeof anime.score === 'number' ? anime.score.toFixed(2) : null;
   const stats = [
     { l: 'SCORE', v: score ?? '—', s: score ? '/10' : 'NOT RATED YET', accent: true },
-    { l: 'STATUS', v: (anime.status || 'UNKNOWN').toUpperCase().slice(0, 12), s: '' },
+    { l: 'STATUS', v: shortStatus(anime.status), s: '' },
     { l: 'EPISODES', v: episodesLabel, s: '' },
-    { l: 'AIRS', v: broadcast.day ? broadcast.day.slice(0, 3).toUpperCase() : '—', s: broadcast.time ? `${broadcast.time} ${tzLabel}` : '' },
+    {
+      l: 'AIRS',
+      v: broadcast.day ? broadcast.day.slice(0, 3).toUpperCase() : '—',
+      s: broadcast.time ? `${broadcast.time} ${tzLabel}` : '',
+    },
   ];
 
   const studioName = anime.rawJikan?.studios?.[0]?.name?.toUpperCase();
   const ratingChip = anime.rawJikan?.rating ? anime.rawJikan.rating.split(' - ')[0].toUpperCase() : null;
+  const airedRange = anime.rawJikan?.aired?.string || null;
   const genres = anime.genres || [];
+  const synopsis = cleanSynopsis(anime.synopsis);
+  const synopsisIsLong = synopsis.length > SYNOPSIS_LIMIT + 40;
+  const synopsisShown =
+    synopsisIsLong && !showFullSynopsis ? `${synopsis.slice(0, SYNOPSIS_LIMIT).trim()}…` : synopsis;
 
   return (
-    <div className="ink-root paper-bg page-shell" style={{ minHeight: '100vh' }}>
+    <div className="ink-root paper-bg page-shell">
+      <Head>
+        <title>{`${titleEn} · Animephile`}</title>
+      </Head>
       <TopNav user={user} logout={logout} />
 
-      <div style={{ padding: '14px clamp(16px, 4vw, 28px)', borderBottom: '1.5px solid var(--ink)', background: 'var(--paper-2)' }}>
-        <div className="idx">
-          <Link href="/" style={{ color: 'var(--muted)' }}>DISCOVER</Link>
-          {genres[0] && (
-            <>
-              {' / '}
-              <span style={{ color: 'var(--muted)' }}>{genres[0].toUpperCase()}</span>
-            </>
-          )}
-          {' / '}
-          <span style={{ color: 'var(--ink)' }}>{(titleEn || '').toUpperCase()}</span>
-        </div>
-      </div>
+      <nav className="breadcrumb idx" aria-label="Breadcrumb">
+        <Link href="/">DISCOVER</Link>
+        {genres[0] && <> / <span>{genres[0].toUpperCase()}</span></>}
+        {' / '}
+        <span style={{ color: 'var(--ink)' }}>{(titleEn || '').toUpperCase()}</span>
+      </nav>
 
-      <div
-        className="page-section"
-        style={{
-          borderBottom: '2.5px solid var(--ink)',
-          position: 'relative',
-          overflow: 'hidden',
-        }}
-      >
-        <div className="halftone-fade" style={{ position: 'absolute', inset: 0, opacity: 0.1 }} />
-        <div
-          className="detail-main-sm detail-hero-sm"
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '320px 1fr 280px',
-            gap: 'clamp(20px, 4vw, 36px)',
-            position: 'relative',
-          }}
-        >
-          <div className="detail-poster-sm">
-            <div className="shadow-hard rotate-n2">
+      <div className="page-hero">
+        <div className="halftone-fade" style={{ opacity: 0.1 }} />
+        <div className="detail-hero">
+          <div className="detail-poster-col reveal">
+            <div className="shadow-hard rotate-n2 detail-poster">
               <PosterPlaceholder
                 title={titleEn?.split(':')[0]}
                 jp={(anime.titleJapanese || '').slice(0, 2)}
-                w={320}
-                h={460}
                 variant="halftone"
                 accent="red"
-                imageUrl={cover}
+                imageUrl={anime.imageUrl}
+                alt={`${titleEn} cover art`}
+                eager
               />
             </div>
-            <div className="detail-actions-sm" style={{ marginTop: 24, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                style={{ justifyContent: 'center', padding: '14px' }}
-                onClick={onFollow}
-                disabled={following || isSubscribed}
-              >
-                {followMessage || (
-                  following ? 'FOLLOWING…'
-                  : isSubscribed ? '✓ FOLLOWING — EMAIL ON'
-                  : '+ FOLLOW — EMAIL ON SIGNUP'
-                )}
-              </button>
+            <div className="detail-actions">
+              <FollowButton
+                malId={anime.malId}
+                title={anime.title}
+                item={anime.rawJikan}
+                size="lg"
+                primary
+                block
+                followLabel="+ FOLLOW · GET EPISODE EMAILS"
+                followingLabel="✓ FOLLOWING · EMAILS ON"
+              />
               {anime.trailerUrl && (
-                <a
-                  className="btn"
-                  style={{ justifyContent: 'center', padding: '14px' }}
-                  href={anime.trailerUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
+                <a className="btn btn-block" href={anime.trailerUrl} target="_blank" rel="noopener noreferrer">
                   ▶ WATCH TRAILER
                 </a>
               )}
               <a
-                className="btn btn-ghost"
-                style={{ justifyContent: 'center', padding: '8px', fontSize: 11 }}
+                className="btn btn-ghost btn-sm btn-block"
                 href={`https://myanimelist.net/anime/${anime.malId}`}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -306,77 +309,63 @@ export default function AnimeDetailPage() {
             </div>
           </div>
 
-          <div>
+          <div className="reveal" style={{ minWidth: 0, '--i': 1 }}>
             <div className="idx" style={{ marginBottom: 8 }}>
-              — {[...genres.slice(0, 4)].map((g) => g.toUpperCase()).join(' · ') || 'GENRES UNKNOWN'}
+              — {genres.slice(0, 4).map((g) => g.toUpperCase()).join(' · ') || 'GENRES UNKNOWN'}
             </div>
-            <h1 className="display" style={{ fontSize: 'clamp(36px, 10vw, 88px)', lineHeight: 0.85, margin: 0, wordBreak: 'break-word' }}>
+            <h1 className="display detail-title">
               {titleEn}
-              <span style={{ color: 'var(--vermilion)' }}>.</span>
+              <span className="accent">.</span>
             </h1>
             {anime.titleJapanese && (
-              <div className="jp" style={{ fontSize: 'clamp(18px, 4vw, 28px)', color: 'var(--muted)', marginTop: 8 }}>
+              <div className="jp" lang="ja" style={{ fontSize: 'clamp(18px, 3vw, 28px)', color: 'var(--muted)', marginTop: 10 }}>
                 {anime.titleJapanese}
               </div>
             )}
 
-            <div className="mobile-action-row" style={{ display: 'flex', gap: 8, marginTop: 18, flexWrap: 'wrap' }}>
-              {anime.airing && <span className="chip chip-red">● AIRING NOW</span>}
+            <div className="chip-row" style={{ marginTop: 18 }}>
+              {isAiring && <span className="chip chip-red">● AIRING NOW</span>}
               {studioName && <span className="chip">{studioName}</span>}
               {episodesLabel !== '—' && <span className="chip">{episodesLabel} EPS</span>}
               {ratingChip && <span className="chip">{ratingChip}</span>}
             </div>
 
-            {anime.synopsis && (
-              <p
-                style={{
-                  fontSize: 16,
-                  lineHeight: 1.55,
-                  marginTop: 24,
-                  maxWidth: 580,
-                  color: 'var(--ink-2)',
-                }}
-                className="detail-summary-sm"
-              >
-                {anime.synopsis.length > 360 ? `${anime.synopsis.slice(0, 360).trim()}…` : anime.synopsis}
+            {synopsis && (
+              <p className="detail-summary">
+                {synopsisShown}
+                {synopsisIsLong && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="idx"
+                      onClick={() => setShowFullSynopsis((v) => !v)}
+                      aria-expanded={showFullSynopsis}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        padding: 0,
+                        color: 'var(--vermilion)',
+                        textDecoration: 'underline',
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {showFullSynopsis ? 'SHOW LESS' : 'READ MORE'}
+                    </button>
+                  </>
+                )}
               </p>
             )}
 
-            <div
-              className="detail-stats-sm detail-quad-sm"
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(4, 1fr)',
-                gap: 0,
-                marginTop: 28,
-                border: '1.5px solid var(--ink)',
-                background: 'var(--paper)',
-                alignSelf: 'flex-start',
-                maxWidth: 600,
-              }}
-            >
-              {stats.map((m, i) => (
-                <div
-                  key={m.l}
-                  style={{
-                    padding: 'clamp(10px, 2vw, 14px) clamp(12px, 2.5vw, 22px)',
-                    borderRight: i < stats.length - 1 ? '1.5px solid var(--ink)' : 'none',
-                    minWidth: 0,
-                  }}
-                >
+            <div className="stat-grid cols-4 detail-stats">
+              {stats.map((m) => (
+                <div key={m.l} className="stat-cell">
                   <div className="idx" style={{ marginBottom: 4 }}>{m.l}</div>
-                  <div
-                    className="display"
-                    style={{
-                      fontSize: 'clamp(20px, 4vw, 28px)',
-                      color: m.accent ? 'var(--vermilion)' : 'var(--ink)',
-                    }}
-                  >
+                  <div className={`display stat-value${m.accent ? ' accent' : ''}`}>
                     {m.v}
                     {m.s && (
-                      <span style={{ fontSize: 12, color: 'var(--muted)', marginLeft: 4 }}>
-                        {m.s}
-                      </span>
+                      <span style={{ fontSize: 12, color: 'var(--muted)', marginLeft: 4, whiteSpace: 'nowrap' }}>{m.s}</span>
                     )}
                   </div>
                 </div>
@@ -384,152 +373,80 @@ export default function AnimeDetailPage() {
             </div>
           </div>
 
-          <div
-            className="shadow-hard detail-side-sm"
-            style={{
-              background: 'var(--ink)',
-              color: 'var(--paper)',
-              padding: 24,
-              height: 'fit-content',
-            }}
-          >
-            <div className="idx" style={{ color: 'var(--vermilion)', marginBottom: 8 }}>
-              — NEXT EPISODE DROPS IN
-            </div>
-            {countdown ? (
-              <div style={{ display: 'flex', gap: 10, marginTop: 10, flexWrap: 'wrap' }}>
-                {[
-                  { v: pad2(countdown.days), l: 'DAYS' },
-                  { v: pad2(countdown.hours), l: 'HRS' },
-                  { v: pad2(countdown.mins), l: 'MIN' },
-                  { v: pad2(countdown.secs), l: 'SEC' },
-                ].map((t) => (
-                  <div
-                    key={t.l}
-                    style={{
-                      background: 'var(--paper)',
-                      color: 'var(--ink)',
-                      padding: '10px 8px',
-                      minWidth: 50,
-                      textAlign: 'center',
-                      border: '1.5px solid var(--vermilion)',
-                    }}
-                  >
-                    <div className="display" style={{ fontSize: 26 }}>{t.v}</div>
-                    <div className="idx" style={{ fontSize: 8, marginTop: 2 }}>{t.l}</div>
+          <aside className="detail-side shadow-hard reveal" style={{ '--i': 2 }}>
+            {nextDate ? (
+              <>
+                <div className="idx accent" style={{ marginBottom: 8 }}>— NEXT EPISODE DROPS IN</div>
+                <Countdown target={nextDate} onElapsed={rollOver} />
+                <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1.5px dashed var(--paper-3)' }}>
+                  {upcomingEpisodeNumber != null && (
+                    <div className="idx" style={{ color: 'var(--paper-3)', marginBottom: 4 }}>
+                      EPISODE {upcomingEpisodeNumber}
+                    </div>
+                  )}
+                  <div className="display" style={{ fontSize: 18, lineHeight: 1.1, marginTop: 6 }}>
+                    {formatDateInTz(nextDate, tz)} · {formatTimeInTz(nextDate, tz, tzLabel)}
                   </div>
-                ))}
-              </div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--paper-3)', marginTop: 6 }}>
+                    ({formatTimeInTz(nextDate, undefined, 'YOUR TIME')})
+                  </div>
+                </div>
+              </>
             ) : (
-              <div className="mono" style={{ color: 'var(--paper-3)', marginTop: 10, fontSize: 11 }}>
-                NO BROADCAST SCHEDULE
-              </div>
-            )}
-
-            {nextDate && (
-              <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1.5px dashed var(--paper-3)' }}>
-                {upcomingEpisodeNumber != null && (
-                  <div className="idx" style={{ color: 'var(--paper-3)', marginBottom: 4 }}>
-                    EPISODE {upcomingEpisodeNumber}
+              <>
+                <div className="idx accent" style={{ marginBottom: 8 }}>
+                  — {isAiring ? 'ON AIR' : isUpcoming ? 'COMING SOON' : 'BROADCAST'}
+                </div>
+                <div className="display" style={{ fontSize: 26, lineHeight: 1 }}>
+                  {isAiring ? 'SCHEDULE TBA' : isUpcoming ? 'NOT YET AIRED' : shortStatus(anime.status)}
+                </div>
+                {airedRange && airedRange !== 'Not available' && (
+                  <div className="mono" style={{ color: 'var(--paper-3)', marginTop: 10, fontSize: 11, lineHeight: 1.5 }}>
+                    {isUpcoming ? 'PREMIERES ' : 'AIRED '}{airedRange.toUpperCase()}
                   </div>
                 )}
-                <div className="display" style={{ fontSize: 18, lineHeight: 1, marginTop: 6 }}>
-                  {formatDateInTz(nextDate, tz)} · {formatTimeInTz(nextDate, tz, tzLabel)}
-                </div>
-                <div className="mono" style={{ fontSize: 11, color: 'var(--paper-3)', marginTop: 6 }}>
-                  ({formatTimeInTz(nextDate, Intl.DateTimeFormat().resolvedOptions().timeZone, 'LOCAL')})
-                </div>
-              </div>
+              </>
             )}
 
             {user.email && (
-              <div className="bubble bubble-up" style={{ marginTop: 18, background: 'var(--paper)', color: 'var(--ink)' }}>
+              <div className="bubble bubble-up" style={{ marginTop: 18, color: 'var(--ink)', fontWeight: 500, overflowWrap: 'anywhere' }}>
                 {isSubscribed ? (
-                  <>We&apos;ll email <b>{user.email}</b> the moment it drops.</>
+                  <>We&apos;ll email <b>{user.email}</b> when a new episode drops.</>
                 ) : (
-                  <>Follow to get an email at <b>{user.email}</b> when it drops.</>
+                  <>Follow to get an email at <b>{user.email}</b> when a new episode drops.</>
                 )}
               </div>
             )}
-          </div>
+          </aside>
         </div>
       </div>
 
       {(recentAired.length > 0 || upcomingEpisodeNumber != null) && (
-        <div className="page-section" style={{ borderBottom: '2.5px solid var(--ink)' }}>
+        <section className="page-section section-ruled">
           <SectionHeader idx="01" kicker="THE EPISODE LOG" title="EPISODES" jp="エピソード" />
 
-          <div className="detail-episodes-sm" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 14 }}>
+          <div className="episode-grid">
             {upcomingEpisodeNumber != null && nextDate && (
-              <div
-                style={{
-                  display: 'flex',
-                  gap: 14,
-                  padding: 14,
-                  border: '1.5px solid var(--ink)',
-                  background: 'var(--ink)',
-                  color: 'var(--paper)',
-                }}
-              >
-                <div
-                  className="display"
-                  style={{
-                    fontSize: 48,
-                    color: 'var(--vermilion)',
-                    minWidth: 70,
-                    lineHeight: 0.9,
-                  }}
-                >
+              <div className="episode-card is-next">
+                <div className={`display episode-num${upcomingEpisodeNumber > 999 ? ' is-long' : ''}`}>
                   {upcomingEpisodeNumber}
                 </div>
-                <div style={{ flex: 1 }}>
-                  <div className="idx" style={{ color: 'var(--paper-3)' }}>
-                    {formatDateInTz(nextDate, tz)}
-                  </div>
-                  <div
-                    className="display"
-                    style={{ fontSize: 20, marginTop: 4, textTransform: 'none' }}
-                  >
-                    Coming up
-                  </div>
-                  <div className="idx" style={{ marginTop: 6, color: 'var(--vermilion)' }}>
-                    {isSubscribed ? '● COMING UP — YOU’LL GET AN EMAIL' : '● COMING UP — FOLLOW TO GET EMAILED'}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="idx" style={{ color: 'var(--paper-3)' }}>{formatDateInTz(nextDate, tz)}</div>
+                  <div className="display episode-title">Coming up</div>
+                  <div className="idx accent" style={{ marginTop: 6 }}>
+                    {isSubscribed ? '● YOU’LL GET AN EMAIL' : '● FOLLOW TO GET EMAILED'}
                   </div>
                 </div>
               </div>
             )}
             {recentAired.map((e) => (
-              <div
-                key={e.mal_id}
-                style={{
-                  display: 'flex',
-                  gap: 14,
-                  padding: 14,
-                  border: '1.5px solid var(--ink)',
-                  background: 'var(--paper)',
-                  color: 'var(--ink)',
-                }}
-              >
-                <div
-                  className="display"
-                  style={{
-                    fontSize: 48,
-                    color: 'var(--vermilion)',
-                    minWidth: 70,
-                    lineHeight: 0.9,
-                  }}
-                >
-                  {e.mal_id}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div className="idx" style={{ color: 'var(--muted)' }}>{formatEpDate(e.aired)}</div>
-                  <div
-                    className="display"
-                    style={{ fontSize: 20, marginTop: 4, textTransform: 'none' }}
-                  >
-                    {e.title || `Episode ${e.mal_id}`}
-                  </div>
-                  <div className="idx" style={{ marginTop: 6, color: 'var(--muted)' }}>
+              <div key={e.mal_id} className="episode-card">
+                <div className={`display episode-num${e.mal_id > 999 ? ' is-long' : ''}`}>{e.mal_id}</div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="idx">{formatEpDate(e.aired)}</div>
+                  <div className="display episode-title">{e.title || `Episode ${e.mal_id}`}</div>
+                  <div className="idx" style={{ marginTop: 6 }}>
                     ✓ AIRED
                     {e.filler && ' · FILLER'}
                     {e.recap && ' · RECAP'}
@@ -537,11 +454,11 @@ export default function AnimeDetailPage() {
                 </div>
                 {e.forum_url && (
                   <a
-                    className="btn"
+                    className="btn btn-xs"
                     href={e.forum_url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    style={{ padding: '6px 10px', fontSize: 10, alignSelf: 'flex-start' }}
+                    style={{ alignSelf: 'flex-start', flexShrink: 0 }}
                   >
                     DISCUSS →
                   </a>
@@ -549,36 +466,34 @@ export default function AnimeDetailPage() {
               </div>
             ))}
           </div>
-        </div>
+        </section>
       )}
 
-      {mainCharacters.length > 0 && (
-        <div className="page-section">
-          <SectionHeader idx="02" kicker="WHO MADE THIS" title="CAST & STAFF" jp="制作" />
-          <div className="characters-grid-sm" style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 14 }}>
-            {mainCharacters.map((c, i) => {
+      {cast.length > 0 && (
+        <section className="page-section">
+          <SectionHeader idx="02" kicker="WHO'S IN IT" title="CHARACTERS & CAST" jp="キャスト" />
+          <div className="cast-grid">
+            {cast.map((c, i) => {
               const charName = c.character?.name || '—';
               const charImg = c.character?.images?.webp?.image_url || c.character?.images?.jpg?.image_url;
               const va = c.voice_actors?.find((v) => v.language === 'Japanese') || c.voice_actors?.[0];
-              const vaName = va?.person?.name?.toUpperCase() || '—';
+              const vaName = va?.person?.name?.toUpperCase();
               return (
-                <div key={`${c.character?.mal_id || i}`} style={{ textAlign: 'center' }}>
-                  <div
-                    className={i % 2 ? 'halftone' : 'stripes'}
-                    style={{
-                      width: '100%',
-                      aspectRatio: '1 / 1',
-                      border: '1.5px solid var(--ink)',
-                      background: charImg ? `var(--paper-3) center/cover no-repeat url(${charImg})` : 'var(--paper-3)',
-                    }}
-                  />
-                  <div style={{ fontWeight: 700, fontSize: 13, marginTop: 8 }}>{charName}</div>
-                  <div className="idx" style={{ marginTop: 2 }}>VOICE · {vaName}</div>
+                <div key={c.character?.mal_id || i} className="cast-card">
+                  <div className="cast-photo">
+                    <PosterPlaceholder
+                      variant={i % 2 ? 'halftone' : 'stripes'}
+                      imageUrl={charImg}
+                      alt=""
+                    />
+                  </div>
+                  <div className="cast-name">{charName}</div>
+                  {vaName && <div className="idx" style={{ marginTop: 2, fontSize: 10 }}>VOICE · {vaName}</div>}
                 </div>
               );
             })}
           </div>
-        </div>
+        </section>
       )}
     </div>
   );

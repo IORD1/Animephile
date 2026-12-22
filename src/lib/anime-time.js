@@ -49,9 +49,14 @@ export function pad2(n) {
   return String(n).padStart(2, '0');
 }
 
+// With no planned episode count, a weekly guess is only believable for about
+// a year: long-running shows take breaks, and the guess drifts by hundreds.
+const MAX_UNCAPPED_ESTIMATE = 52;
+
 // Approximate the most-recently-aired episode number for a Jikan anime item,
 // assuming a weekly broadcast cadence from `aired.from`. Caps at total
-// `episodes` when known. Returns null when `aired.from` is missing/invalid.
+// `episodes` when known. Returns null when `aired.from` is missing/invalid, or
+// when the show has run too long for the guess to mean anything.
 export function approxAiredEpisode(item) {
   const total = item?.episodes;
   const from = item?.aired?.from;
@@ -60,5 +65,6 @@ export function approxAiredEpisode(item) {
   if (Number.isNaN(start.getTime())) return null;
   const weeks = Math.floor((Date.now() - start.getTime()) / (7 * 24 * 60 * 60 * 1000));
   const n = Math.max(1, weeks + 1);
-  return total ? Math.min(total, n) : n;
+  if (total) return Math.min(total, n);
+  return n > MAX_UNCAPPED_ESTIMATE ? null : n;
 }

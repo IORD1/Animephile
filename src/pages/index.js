@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import Head from 'next/head';
 import TopNav from '@/components/ui/TopNav';
 import Hero from '@/components/home/Hero';
 import TopRated from '@/components/home/TopRated';
@@ -7,38 +8,41 @@ import HomeFooter from '@/components/home/HomeFooter';
 import Login from '@/components/loginpage';
 import { useAuth } from '@/lib/AuthContext';
 import { useSubscriptions } from '@/lib/useSubscriptions';
+import { useNavCounts } from '@/lib/useNavCounts';
 import { dedupeAnime, sortByScore } from '@/lib/anime-utils';
+
+const FEEDS = ['today', 'top', 'airing', 'manga'];
+const EMPTY_FEEDS = { today: null, top: null, airing: null, manga: null };
 
 export default function Home() {
   const { user, loading, login, logout } = useAuth();
-  const { follow } = useSubscriptions();
+  const { subs, subIds, loaded: subsLoaded } = useSubscriptions();
+  const { unread } = useNavCounts(user?.uid);
+  const uid = user?.uid || null;
 
-  const [today, setToday] = useState([]);
-  const [top, setTop] = useState([]);
-  const [airing, setAiring] = useState([]);
-  const [manga, setManga] = useState([]);
-  const [subs, setSubs] = useState([]);
-  const [followToast, setFollowToast] = useState(null);
-
-  useEffect(() => {
-    fetch('/api/browse/today').then((r) => r.json()).then((d) => setToday(d.data || [])).catch(() => {});
-    fetch('/api/browse/top').then((r) => r.json()).then((d) => setTop(d.data || [])).catch(() => {});
-    fetch('/api/browse/airing').then((r) => r.json()).then((d) => setAiring(d.data || [])).catch(() => {});
-    fetch('/api/browse/manga').then((r) => r.json()).then((d) => setManga(d.data || [])).catch(() => {});
-  }, []);
+  // Each feed is null until its request settles, so sections can show a
+  // placeholder instead of popping in.
+  const [feeds, setFeeds] = useState(EMPTY_FEEDS);
 
   useEffect(() => {
-    if (!user) return;
-    fetch(`/api/subscriptions?firebaseUid=${encodeURIComponent(user.uid)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => setSubs(d?.subscriptions || []))
-      .catch(() => {});
-  }, [user]);
+    if (!uid) return undefined;
+    let cancelled = false;
+    FEEDS.forEach((type) => {
+      fetch(`/api/browse/${type}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!cancelled) setFeeds((prev) => ({ ...prev, [type]: d?.data || [] }));
+        })
+        .catch(() => {
+          if (!cancelled) setFeeds((prev) => ({ ...prev, [type]: [] }));
+        });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [uid]);
 
-  const subIds = useMemo(() => new Set(subs.map((s) => s.malId)), [subs]);
-  const isFollowing = (malId) => subIds.has(malId);
-
-  const todayDeduped = useMemo(() => dedupeAnime(today), [today]);
+  const todayDeduped = useMemo(() => dedupeAnime(feeds.today || []), [feeds.today]);
 
   const featured = useMemo(() => {
     if (!todayDeduped.length) return [];
@@ -52,41 +56,28 @@ export default function Home() {
     [todayDeduped, subIds],
   );
 
-  async function handleFollow(item) {
-    const res = await follow(item.mal_id, item.title, item);
-    if (res?.added) {
-      setSubs((prev) => [...prev, { malId: item.mal_id, animeTitle: item.title }]);
-      setFollowToast(`Following ${item.title}`);
-    } else if (res?.alreadySubscribed) {
-      setFollowToast(`Already following ${item.title}`);
-    } else {
-      setFollowToast('Could not follow.');
-    }
-    setTimeout(() => setFollowToast(null), 2400);
-  }
-
   if (loading) return null;
   if (!user) return <Login loginfunc={login} />;
 
   const firstName = (user.displayName || user.email || 'You').split(/[\s@]/)[0];
 
   return (
-    <div className="ink-root paper-bg" style={{ minHeight: '100vh' }}>
+    <div className="ink-root paper-bg page-shell">
+      <Head>
+        <title>Animephile · Never miss an episode</title>
+      </Head>
       <TopNav user={user} logout={logout} />
       <Hero
         firstName={firstName}
+        loading={feeds.today === null}
         todayCount={todayCount}
         totalToday={todayDeduped.length}
-        subsCount={subs.length}
-        unreadCount={null}
+        subsCount={subsLoaded ? subs.length : null}
+        unreadCount={unread}
         featured={featured}
-        isFollowing={isFollowing}
-        onFollow={handleFollow}
       />
       <TopRated
-        items={airing}
-        isFollowing={isFollowing}
-        onFollow={handleFollow}
+        items={feeds.airing}
         idx="02"
         kicker="ON AIR · BY SCORE"
         title="TOP AIRING"
@@ -94,25 +85,9 @@ export default function Home() {
         action={null}
         actionHref={null}
       />
-      <TopRated items={top} isFollowing={isFollowing} onFollow={handleFollow} idx="03" />
-      <BuzzToday items={manga} />
+      <TopRated items={feeds.top} idx="03" />
+      <BuzzToday items={feeds.manga} />
       <HomeFooter />
-
-      {followToast && (
-        <div
-          className="bubble shadow-hard-sm"
-          style={{
-            position: 'fixed',
-            bottom: 24,
-            right: 24,
-            background: 'var(--ink)',
-            color: 'var(--paper)',
-            zIndex: 50,
-          }}
-        >
-          {followToast}
-        </div>
-      )}
     </div>
   );
 }

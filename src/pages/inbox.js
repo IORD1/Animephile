@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Head from 'next/head';
 import Link from 'next/link';
 import TopNav from '@/components/ui/TopNav';
 import PosterPlaceholder from '@/components/ui/PosterPlaceholder';
 import Stamp from '@/components/ui/Stamp';
-import { useAuth } from '@/lib/AuthContext';
+import Loading from '@/components/ui/Loading';
+import { useRequireAuth } from '@/lib/useRequireAuth';
+import { setUnreadCount } from '@/lib/useNavCounts';
 import { getPosterUrl } from '@/lib/anime-utils';
+import { getJson } from '@/lib/format';
+import { toast } from '@/lib/toast';
 
 const TABS = [
   { id: 'all', label: 'ALL' },
@@ -15,302 +19,309 @@ const TABS = [
   { id: 'news', label: 'PRODUCT NEWS' },
 ];
 
+const TYPE_META = {
+  episode: { chip: 'chip chip-ink', label: 'NEW EP', headline: 'NEW EP JUST DROPPED', stamp: '新' },
+  finale: { chip: 'chip chip-red', label: '★ FINALE', headline: 'SEASON FINALE', stamp: '終' },
+  digest: { chip: 'chip', label: 'DIGEST', headline: 'YOUR WEEKLY DIGEST', stamp: '週' },
+  news: { chip: 'chip', label: 'NEWS', headline: 'NEWS FROM ANIMEPHILE', stamp: '報' },
+};
+
+function typeOf(n) {
+  return TYPE_META[n?.type] ? n.type : 'episode';
+}
+
+function titleOf(n) {
+  const a = n?.anime || {};
+  return a.titleEnglish || a.title || n?.animeTitle || '';
+}
+
 function formatWhen(date) {
   if (!date) return '—';
   const d = new Date(date);
-  const ms = Date.now() - d.getTime();
-  const min = Math.floor(ms / 60000);
+  if (Number.isNaN(d.getTime())) return '—';
+  const min = Math.floor((Date.now() - d.getTime()) / 60000);
   if (min < 60) return min <= 1 ? 'JUST NOW' : `${min} MIN AGO`;
   const hrs = Math.floor(min / 60);
-  if (hrs < 24) return `${hrs} HRS AGO`;
+  if (hrs < 24) return hrs === 1 ? '1 HR AGO' : `${hrs} HRS AGO`;
   const days = Math.floor(hrs / 24);
   if (days === 1) return 'YESTERDAY';
   if (days < 7) return `${days} DAYS AGO`;
   return d.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }).toUpperCase();
 }
 
-function chipClassFor(type) {
-  if (type === 'finale') return 'chip chip-red';
-  if (type === 'digest') return 'chip';
-  if (type === 'news') return 'chip';
-  return 'chip chip-ink';
-}
-
-function chipLabelFor(type) {
-  if (type === 'finale') return '★ FINALE';
-  if (type === 'digest') return '📊 DIGEST';
-  if (type === 'news') return '📢 NEWS';
-  return '✉ NEW EP';
+// The stored plain-text email starts with a banner and the title and ends
+// with a footer; the preview already shows those, so keep only the message.
+function bodyLines(n) {
+  if (!n?.bodyText) return [];
+  const title = (n.animeTitle || '').trim();
+  const lines = [];
+  for (const raw of n.bodyText.split('\n')) {
+    const line = raw.trim();
+    if (line === '---') break;
+    if (!line || line === title) continue;
+    if (/^ANIMEPHILE\b/i.test(line) || /^View on MyAnimeList/i.test(line)) continue;
+    lines.push(line);
+  }
+  return lines.slice(0, 6);
 }
 
 export default function InboxPage() {
-  const { user, loading, logout } = useAuth();
-  const router = useRouter();
+  const { user, logout, ready } = useRequireAuth();
+  const uid = user?.uid || null;
 
   const [tab, setTab] = useState('all');
   const [list, setList] = useState(null);
-  const [unread, setUnread] = useState(0);
-  const [selected, setSelected] = useState(null);
+  const [unread, setUnread] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
   const [error, setError] = useState(null);
+  const [markingAll, setMarkingAll] = useState(false);
+  const previewRef = useRef(null);
 
-  useEffect(() => {
-    if (loading) return;
-    if (!user) {
-      router.replace('/');
-      return;
-    }
+  const load = useCallback(() => {
+    if (!uid) return undefined;
     let cancelled = false;
-    const params = new URLSearchParams({ firebaseUid: user.uid, limit: '50' });
-    if (tab !== 'all') params.set('type', tab);
-    fetch(`/api/notifications?${params.toString()}`)
-      .then((r) => r.json())
+    setError(null);
+    // One request for everything; the tabs filter this list in the browser,
+    // so their counts stay put when you switch between them.
+    getJson(`/api/notifications?firebaseUid=${encodeURIComponent(uid)}&limit=100`)
       .then((d) => {
         if (cancelled) return;
         setList(d.notifications || []);
         setUnread(d.unreadCount || 0);
-        if ((d.notifications || []).length > 0 && !selected) {
-          setSelected(d.notifications[0]);
-        }
       })
-      .catch((err) => { if (!cancelled) setError(err.message || 'Failed to load inbox'); });
+      .catch(() => {
+        if (!cancelled) setError("We couldn't load your inbox.");
+      });
     return () => { cancelled = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, loading, tab, router]);
+  }, [uid]);
+
+  useEffect(() => {
+    if (!ready) return undefined;
+    return load();
+  }, [ready, load]);
+
+  // Keep the nav badge in step with what this page knows.
+  useEffect(() => {
+    if (uid && unread != null) setUnreadCount(uid, unread);
+  }, [uid, unread]);
 
   const tabCounts = useMemo(() => {
-    if (!list) return {};
-    const out = { all: list.length };
-    for (const n of list) {
-      const t = n.type || 'episode';
+    const out = { all: list?.length || 0 };
+    for (const n of list || []) {
+      const t = typeOf(n);
       out[t] = (out[t] || 0) + 1;
     }
     return out;
   }, [list]);
 
+  const visible = useMemo(() => {
+    if (!list) return [];
+    return tab === 'all' ? list : list.filter((n) => typeOf(n) === tab);
+  }, [list, tab]);
+
+  const selected = useMemo(
+    () => visible.find((n) => n._id === selectedId) || visible[0] || null,
+    [visible, selectedId],
+  );
+
   async function markRead(notif) {
-    if (!notif || notif.readAt) return;
+    if (!notif || notif.readAt || !uid) return;
+    const stamp = new Date().toISOString();
+    setList((prev) => (prev || []).map((n) => (n._id === notif._id ? { ...n, readAt: stamp } : n)));
+    setUnread((u) => Math.max(0, (u || 0) - 1));
     try {
-      await fetch(`/api/notifications/${notif._id}`, {
+      await getJson(`/api/notifications/${notif._id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseUid: user.uid, read: true }),
+        body: JSON.stringify({ firebaseUid: uid, read: true }),
       });
-      setList((prev) =>
-        (prev || []).map((n) => (n._id === notif._id ? { ...n, readAt: new Date().toISOString() } : n)),
-      );
-      setUnread((u) => Math.max(0, u - 1));
     } catch {
-      // non-fatal
+      // Not saved: show it as unread again.
+      setList((prev) => (prev || []).map((n) => (n._id === notif._id ? { ...n, readAt: null } : n)));
+      setUnread((u) => (u || 0) + 1);
+    }
+  }
+
+  function open(notif) {
+    setSelectedId(notif._id);
+    markRead(notif);
+    // On narrow screens the preview sits under the list; bring it into view.
+    if (typeof window !== 'undefined' && window.matchMedia('(max-width: 1024px)').matches) {
+      window.requestAnimationFrame(() => {
+        previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
     }
   }
 
   async function markAllRead() {
-    if (!user) return;
+    if (!uid || markingAll) return;
+    setMarkingAll(true);
     try {
-      const res = await fetch('/api/notifications/mark-all-read', {
+      await getJson('/api/notifications/mark-all-read', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseUid: user.uid }),
+        body: JSON.stringify({ firebaseUid: uid }),
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.message || 'Failed');
       const now = new Date().toISOString();
       setList((prev) => (prev || []).map((n) => ({ ...n, readAt: n.readAt || now })));
       setUnread(0);
-    } catch (err) {
-      setError(err.message || 'Failed to mark all read');
+      toast('Inbox marked as read');
+    } catch {
+      toast("Couldn't mark everything as read. Please try again.", { tone: 'red' });
+    } finally {
+      setMarkingAll(false);
     }
   }
 
-  if (loading || !user) return null;
+  if (!ready) return null;
 
   return (
-    <div className="ink-root paper-bg page-shell" style={{ minHeight: '100vh' }}>
+    <div className="ink-root paper-bg page-shell">
+      <Head>
+        <title>{unread ? `(${unread}) Inbox · Animephile` : 'Inbox · Animephile'}</title>
+      </Head>
       <TopNav user={user} logout={logout} />
 
-      <div className="page-section" style={{ borderBottom: '2.5px solid var(--ink)' }}>
+      <header className="page-hero">
         <div className="page-header-stack">
-          <div>
+          <div className="reveal">
             <div className="idx" style={{ marginBottom: 6 }}>
               — EVERY EMAIL WE&apos;VE SENT YOU · IN ONE PLACE
             </div>
-            <h1 className="display" style={{ fontSize: 76, lineHeight: 0.85, margin: 0 }}>
-              INBOX <span style={{ color: 'var(--vermilion)' }}>{unread}</span> NEW
-              <span className="jp" style={{ fontSize: 50 }}>。</span>
+            <h1 className="display page-title">
+              INBOX{' '}
+              {unread == null ? null : unread > 0 ? (
+                <><span className="accent">{unread}</span> NEW</>
+              ) : (
+                'ALL READ'
+              )}
+              <span className="jp">。</span>
             </h1>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={markAllRead}
-              disabled={unread === 0}
-            >
-              MARK ALL READ
+          <div className="reveal" style={{ display: 'flex', gap: 12, flexWrap: 'wrap', '--i': 2 }}>
+            <button type="button" className="btn" onClick={markAllRead} disabled={!unread || markingAll}>
+              {markingAll ? 'MARKING…' : 'MARK ALL READ'}
             </button>
-            <Link href="/profile" className="btn btn-primary">⚙ EMAIL SETTINGS</Link>
+            <Link href="/profile" className="btn btn-primary">EMAIL SETTINGS</Link>
           </div>
         </div>
-      </div>
+      </header>
 
-      <div
-        style={{
-          padding: '14px 28px',
-          borderBottom: '1.5px solid var(--ink)',
-          background: 'var(--paper-2)',
-          display: 'flex',
-          gap: 4,
-          flexWrap: 'wrap',
-        }}
-      >
-        {TABS.map((t) => {
-          const active = tab === t.id;
-          const count = tabCounts[t.id] || 0;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => { setTab(t.id); setSelected(null); }}
-              style={{
-                padding: '8px 14px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                border: '1.5px solid var(--ink)',
-                background: active ? 'var(--ink)' : 'transparent',
-                color: active ? 'var(--paper)' : 'var(--ink)',
-                fontWeight: 700,
-                fontSize: 12,
-                textTransform: 'uppercase',
-                letterSpacing: '0.06em',
-                cursor: 'pointer',
-                fontFamily: 'inherit',
-              }}
-            >
-              {t.label}
-              <span
-                style={{
-                  background: active ? 'var(--vermilion)' : 'var(--ink)',
-                  color: 'var(--paper)',
-                  padding: '1px 6px',
-                  fontFamily: 'JetBrains Mono, monospace',
-                  fontSize: 10,
-                }}
-              >
-                {count}
-              </span>
-            </button>
-          );
-        })}
+      <div className="filter-bar" role="tablist" aria-label="Notification type">
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            className={`tab-btn${tab === t.id ? ' is-active' : ''}`}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+            <span className="tab-count">{tabCounts[t.id] || 0}</span>
+          </button>
+        ))}
       </div>
-
-      {error && <p className="idx" style={{ padding: 20, textAlign: 'center', color: 'var(--vermilion)' }}>{error}</p>}
 
       <div className="inbox-layout">
-        <div style={{ borderRight: '1.5px solid var(--ink)' }}>
-          {list === null ? (
-            <p className="idx" style={{ padding: 32, textAlign: 'center' }}>LOADING…</p>
-          ) : list.length === 0 ? (
-            <div style={{ padding: 48, textAlign: 'center' }}>
-              <div className="display" style={{ fontSize: 24 }}>NO NOTIFICATIONS YET</div>
-              <p style={{ color: 'var(--muted)', marginTop: 12 }}>
-                Once you start following anime, episode alerts will land here.
+        <div className="inbox-list">
+          {error ? (
+            <div style={{ padding: 'clamp(28px, 6vw, 48px) 20px', textAlign: 'center' }}>
+              <div className="display" style={{ fontSize: 22 }}>SOMETHING WENT WRONG</div>
+              <p style={{ color: 'var(--muted)', margin: '12px 0 0' }}>{error} Check your connection and try again.</p>
+              <button type="button" className="btn btn-sm" style={{ marginTop: 16 }} onClick={load}>
+                TRY AGAIN
+              </button>
+            </div>
+          ) : list === null ? (
+            <Loading />
+          ) : visible.length === 0 ? (
+            <div style={{ padding: 'clamp(28px, 6vw, 48px) 20px', textAlign: 'center' }}>
+              <div className="display" style={{ fontSize: 24 }}>
+                {list.length === 0 ? 'NO NOTIFICATIONS YET' : 'NOTHING IN THIS TAB'}
+              </div>
+              <p style={{ color: 'var(--muted)', margin: '12px auto 0', maxWidth: '44ch' }}>
+                {list.length === 0
+                  ? 'Once you follow a show, its episode alerts will land here.'
+                  : 'No emails of this kind have been sent to you yet.'}
               </p>
             </div>
           ) : (
-            <>
-              {list.map((n) => {
-                const a = n.anime || {};
+            <div key={tab} className="fade-in">
+              {visible.map((n) => {
+                const type = typeOf(n);
+                const meta = TYPE_META[type];
+                const title = titleOf(n);
                 const isSelected = selected?._id === n._id;
                 const isUnread = !n.readAt;
-                const type = n.type || 'episode';
-                const cover = getPosterUrl(a);
-                const titleShort = (n.animeTitle || a.title || '').split(/[:×]/)[0].trim().slice(0, 12);
-                const ep = n.episodeId
-                  ? String(n.episodeId).padStart(2, '0')
-                  : type === 'digest' ? 'WK' : '—';
+                const ep = n.episodeId ? String(n.episodeId).padStart(2, '0') : null;
                 return (
                   <div
                     key={n._id}
-                    className="inbox-row-sm"
+                    className={`inbox-row${isSelected ? ' is-selected' : ''}${isUnread ? ' is-unread' : ''}`}
                     role="button"
                     tabIndex={0}
-                    onClick={() => { setSelected(n); markRead(n); }}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onClick={() => open(n)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') { setSelected(n); markRead(n); }
-                    }}
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: '6px 80px 1fr auto',
-                      gap: 14,
-                      padding: '18px 24px',
-                      alignItems: 'center',
-                      borderBottom: '1.5px solid var(--paper-3)',
-                      background: isSelected ? 'var(--paper-2)' : 'var(--paper)',
-                      cursor: 'pointer',
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        open(n);
+                      }
                     }}
                   >
-                    <div className="inbox-row-main" style={{ display: 'contents' }}>
-                      <div
-                        style={{
-                          width: 6,
-                          height: 60,
-                          background: isUnread ? 'var(--vermilion)' : 'transparent',
-                        }}
+                    <div className="inbox-row-marker" />
+                    <div className="inbox-row-poster">
+                      <PosterPlaceholder
+                        title={title.split(/[:×]/)[0].trim().slice(0, 12)}
+                        variant="halftone"
+                        imageUrl={getPosterUrl(n.anime)}
+                        alt=""
                       />
-                      <div style={{ width: 64, height: 90 }}>
-                        <PosterPlaceholder
-                          title={titleShort}
-                          jp=""
-                          w={64}
-                          h={90}
-                          variant="halftone"
-                          imageUrl={cover}
-                        />
-                      </div>
-                      <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
-                          <span className={chipClassFor(type)} style={{ fontSize: 9 }}>
-                            {chipLabelFor(type)}
-                          </span>
-                          <span className="display" style={{ fontSize: 18 }}>
-                            {n.animeTitle || a.title || n.subject}
-                          </span>
-                          {isUnread && (
-                            <span
-                              style={{
-                                width: 8, height: 8, background: 'var(--vermilion)', borderRadius: 999,
-                              }}
-                            />
-                          )}
-                        </div>
-                        <div style={{ fontSize: 13, color: 'var(--ink-2)', lineHeight: 1.4 }}>
-                          {n.subject}
-                        </div>
-                        <div className="idx" style={{ marginTop: 8 }}>{formatWhen(n.sentAt)}</div>
-                      </div>
                     </div>
-                    <div className="inbox-row-ep" style={{ textAlign: 'right' }}>
-                      <div className="ep-badge">{ep}</div>
-                      <div className="idx" style={{ marginTop: 4 }}>EP</div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                        <span className={meta.chip} style={{ fontSize: 9 }}>{meta.label}</span>
+                        {n.status === 'failed' && (
+                          <span className="chip" style={{ fontSize: 9, borderStyle: 'dashed' }}>NOT DELIVERED</span>
+                        )}
+                        {isUnread && <span className="sr-only">Unread</span>}
+                      </div>
+                      <div className="display inbox-row-title">{title || n.subject}</div>
+                      <div style={{ fontSize: 13, color: 'var(--ink-2)', lineHeight: 1.4, marginTop: 4, overflowWrap: 'anywhere' }}>
+                        {n.subject}
+                      </div>
+                      <div className="idx" style={{ marginTop: 8 }}>{formatWhen(n.sentAt)}</div>
                     </div>
+                    {ep ? (
+                      <div style={{ textAlign: 'right' }}>
+                        <div className="ep-badge">{ep}</div>
+                        <div className="idx" style={{ marginTop: 4 }}>EP</div>
+                      </div>
+                    ) : (
+                      <span className="idx" aria-hidden="true">→</span>
+                    )}
                   </div>
                 );
               })}
               <div style={{ padding: '18px 24px', textAlign: 'center' }} className="idx">
-                — END OF FEED · SHOWING {list.length} —
+                — END OF FEED · SHOWING {visible.length} —
               </div>
-            </>
+            </div>
           )}
         </div>
 
-        <div className="inbox-preview-mobile" style={{ padding: 28, background: 'var(--paper-2)' }}>
-          <div className="idx" style={{ marginBottom: 12 }}>— SELECTED · EMAIL PREVIEW</div>
-          {selected ? (
-            <EmailPreview notification={selected} userEmail={user.email} />
-          ) : (
-            <div className="bubble">Select a notification to preview the email.</div>
-          )}
+        <div className="inbox-preview" ref={previewRef}>
+          <div className="inbox-preview-inner">
+            <div className="idx" style={{ marginBottom: 12 }}>— SELECTED · EMAIL PREVIEW</div>
+            {selected ? (
+              <EmailPreview key={selected._id} notification={selected} userEmail={user.email} />
+            ) : (
+              <div className="bubble bubble-plain" style={{ fontWeight: 500 }}>
+                {list === null ? 'Loading your emails…' : 'Pick a notification to preview the email.'}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -318,11 +329,13 @@ export default function InboxPage() {
 }
 
 function EmailPreview({ notification, userEmail }) {
-  const a = notification.anime || {};
-  const animeTitle = (notification.animeTitle || a.title || 'YOUR ANIME').toUpperCase();
+  const meta = TYPE_META[typeOf(notification)];
+  const animeTitle = (titleOf(notification) || 'YOUR ANIME').toUpperCase();
+  const lines = bodyLines(notification);
+  const hasAnime = Number.isInteger(notification.malId);
 
   return (
-    <div className="shadow-hard" style={{ background: 'var(--paper)', border: '1.5px solid var(--ink)' }}>
+    <div className="shadow-hard fade-in" style={{ background: 'var(--paper)', border: '1.5px solid var(--ink)' }}>
       <div
         style={{
           padding: '14px 18px',
@@ -331,57 +344,64 @@ function EmailPreview({ notification, userEmail }) {
           color: 'var(--paper)',
         }}
       >
-        <div className="mono" style={{ fontSize: 10, marginBottom: 6, color: 'var(--paper-3)' }}>
+        <div className="mono" style={{ fontSize: 10, marginBottom: 6, color: 'var(--paper-3)', overflowWrap: 'anywhere' }}>
           FROM: ANIMEPHILE &lt;{process.env.NEXT_PUBLIC_FROM_EMAIL || 'updates@animephile.app'}&gt;
         </div>
-        <div className="mono" style={{ fontSize: 10, color: 'var(--paper-3)' }}>
+        <div className="mono" style={{ fontSize: 10, color: 'var(--paper-3)', overflowWrap: 'anywhere' }}>
           TO: {notification.email || userEmail}
         </div>
-        <div className="display" style={{ fontSize: 22, marginTop: 10 }}>{notification.subject}</div>
+        <div className="display" style={{ fontSize: 22, marginTop: 10, lineHeight: 1.08, overflowWrap: 'anywhere' }}>
+          {notification.subject}
+        </div>
       </div>
 
       <div style={{ padding: '24px 22px' }}>
-        <Stamp size={60} fontSize={22} rotate={-8} style={{ marginBottom: 16 }}>新</Stamp>
+        <Stamp size={60} fontSize={22} rotate={-8} className="stamp-in" style={{ marginBottom: 16 }}>
+          {meta.stamp}
+        </Stamp>
 
-        <div className="display" style={{ fontSize: 30, lineHeight: 0.9 }}>
-          NEW EP JUST DROPPED
+        <div className="display" style={{ fontSize: 30, lineHeight: 0.95 }}>
+          {meta.headline}
           <span className="jp" style={{ fontSize: 24 }}>、</span>
         </div>
-        <div className="display" style={{ fontSize: 22, lineHeight: 0.9, marginTop: 6, color: 'var(--vermilion)' }}>
+        <div className="display accent" style={{ fontSize: 22, lineHeight: 1.05, marginTop: 8, overflowWrap: 'anywhere' }}>
           {animeTitle}
         </div>
 
-        <p style={{ fontSize: 14, lineHeight: 1.6, marginTop: 18, color: 'var(--ink-2)' }}>
-          {notification.bodyText
-            ? notification.bodyText.split('\n').slice(0, 6).join(' ').slice(0, 320)
-            : 'A new episode is now streaming. Tap through to watch.'}
-        </p>
-
-        <div style={{ display: 'flex', gap: 10, marginTop: 22 }}>
-          <Link href={`/anime/${notification.malId}`} className="btn btn-primary">
-            ▶ OPEN ANIME
-          </Link>
-          <a
-            className="btn"
-            href={`https://myanimelist.net/anime/${notification.malId}`}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            VIEW ON MAL
-          </a>
+        <div style={{ fontSize: 14, lineHeight: 1.6, marginTop: 18, color: 'var(--ink-2)' }}>
+          {lines.length > 0 ? (
+            lines.map((line, i) => (
+              <p key={i} style={{ margin: i === 0 ? 0 : '6px 0 0', overflowWrap: 'anywhere' }}>{line}</p>
+            ))
+          ) : (
+            <p style={{ margin: 0 }}>
+              {notification.status === 'failed'
+                ? "We tried to send this one, but the email didn't go through."
+                : 'A new episode is out. Open the show to see the details.'}
+            </p>
+          )}
         </div>
 
-        <div
-          style={{
-            marginTop: 28,
-            paddingTop: 18,
-            borderTop: '1.5px solid var(--paper-3)',
-          }}
-          className="mono"
-        >
-          <div style={{ fontSize: 11, color: 'var(--muted)', lineHeight: 1.5 }}>
+        {hasAnime && (
+          <div style={{ display: 'flex', gap: 12, marginTop: 22, flexWrap: 'wrap' }}>
+            <Link href={`/anime/${notification.malId}`} className="btn btn-primary">
+              OPEN ANIME →
+            </Link>
+            <a
+              className="btn"
+              href={`https://myanimelist.net/anime/${notification.malId}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              VIEW ON MAL
+            </a>
+          </div>
+        )}
+
+        <div className="mono" style={{ marginTop: 28, paddingTop: 18, borderTop: '1.5px solid var(--paper-3)' }}>
+          <div style={{ fontSize: 11, color: 'var(--muted)', lineHeight: 1.6 }}>
             You&apos;re getting this because you follow <b>{animeTitle}</b>.<br />
-            <Link href="/profile">Manage subscriptions · Pause emails · Unsubscribe</Link>
+            <Link href="/profile" className="text-link">Manage subscriptions and email settings</Link>
           </div>
         </div>
       </div>

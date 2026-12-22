@@ -7,6 +7,12 @@ const ADMIN_EMAILS = (process.env.NEXT_PUBLIC_ADMIN_EMAILS || '')
   .map((s) => s.trim())
   .filter(Boolean);
 
+const CANCELLED_CODES = new Set([
+  'auth/popup-closed-by-user',
+  'auth/cancelled-popup-request',
+  'auth/user-cancelled',
+]);
+
 function isAdminEmail(email) {
   return !!email && ADMIN_EMAILS.includes(email);
 }
@@ -21,7 +27,13 @@ function syncUserToBackend(user) {
       displayName: user.displayName,
       photoURL: user.photoURL,
     }),
-  }).catch((err) => console.error('user sync failed:', err));
+  })
+    .then((res) => {
+      if (!res.ok) console.error('user sync failed: status', res.status);
+      // Read the body so the browser can finish and reuse the connection.
+      return res.text();
+    })
+    .catch((err) => console.error('user sync failed:', err));
 }
 
 const AuthContext = createContext({
@@ -45,8 +57,26 @@ export function AuthProvider({ children }) {
     return unsub;
   }, []);
 
+  // Resolves to { ok } instead of throwing, so the login button can show
+  // what happened. Closing the Google popup is not an error.
   const login = useCallback(async () => {
-    await signInWithPopup(auth, googleProvider);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      return { ok: true };
+    } catch (err) {
+      const code = err?.code || '';
+      if (CANCELLED_CODES.has(code)) return { ok: false, cancelled: true };
+      console.error('login failed:', err);
+      return {
+        ok: false,
+        error:
+          code === 'auth/popup-blocked'
+            ? 'Your browser blocked the sign-in popup. Allow popups for this site and try again.'
+            : code === 'auth/network-request-failed'
+              ? 'Network problem while signing in. Check your connection and try again.'
+              : 'Sign-in failed. Please try again.',
+      };
+    }
   }, []);
 
   const logout = useCallback(async () => {

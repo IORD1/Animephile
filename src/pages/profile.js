@@ -1,111 +1,107 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/router';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Head from 'next/head';
 import Link from 'next/link';
 import TopNav from '@/components/ui/TopNav';
 import SectionHeader from '@/components/ui/SectionHeader';
 import PosterPlaceholder from '@/components/ui/PosterPlaceholder';
 import Stamp from '@/components/ui/Stamp';
+import Loading from '@/components/ui/Loading';
 import { initialsFrom } from '@/components/ui/Avatar';
-import { useAuth } from '@/lib/AuthContext';
+import { useRequireAuth } from '@/lib/useRequireAuth';
+import { useSubscriptions } from '@/lib/useSubscriptions';
 import { getPosterUrl } from '@/lib/anime-utils';
+import { getJson } from '@/lib/format';
+import { toast } from '@/lib/toast';
 
 const FILTERS = [
   { id: 'all', label: 'ALL' },
   { id: 'airing', label: 'AIRING' },
   { id: 'complete', label: 'COMPLETE' },
-  { id: 'hiatus', label: 'HIATUS' },
+  { id: 'upcoming', label: 'UPCOMING' },
 ];
 
+// MyAnimeList statuses: "Currently Airing", "Finished Airing", "Not yet aired".
 function statusOf(sub) {
   const s = (sub.anime?.status || '').toLowerCase();
-  if (s.includes('airing') || s.includes('publishing')) return 'airing';
-  if (s.includes('hiatus')) return 'hiatus';
-  if (s.includes('finished') || s.includes('complete')) return 'complete';
+  if (s.includes('not yet') || s.includes('hiatus')) return 'upcoming';
+  if (s.includes('currently') || s.includes('publishing')) return 'airing';
   return 'complete';
 }
 
+function toDate(value) {
+  if (!value) return null;
+  const d = typeof value === 'string' ? new Date(value) : value;
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function formatJoined(date) {
-  if (!date) return '—';
-  const d = typeof date === 'string' ? new Date(date) : date;
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' }).toUpperCase();
+  const d = toDate(date);
+  return d ? d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' }).toUpperCase() : '—';
 }
 
 function formatFollowed(date) {
-  if (!date) return 'Followed —';
-  const d = typeof date === 'string' ? new Date(date) : date;
-  if (Number.isNaN(d.getTime())) return 'Followed —';
-  return `Followed ${d.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' })}`;
+  const d = toDate(date);
+  return d
+    ? `Followed ${d.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' })}`
+    : null;
 }
 
-function Toggle({ on, onClick, disabled }) {
+function Toggle({ on, onClick, disabled, label }) {
   return (
     <button
       type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      className="toggle"
       onClick={onClick}
       disabled={disabled}
-      style={{
-        width: 52, height: 26, border: '1.5px solid var(--ink)',
-        background: on ? 'var(--vermilion)' : 'var(--paper-3)',
-        position: 'relative', cursor: disabled ? 'not-allowed' : 'pointer',
-        padding: 0, opacity: disabled ? 0.5 : 1,
-      }}
-      aria-pressed={on}
-    >
-      <div
-        style={{
-          position: 'absolute', top: 2, left: on ? 26 : 2,
-          width: 20, height: 20, background: 'var(--paper)',
-          border: '1.5px solid var(--ink)',
-          transition: 'left 0.15s',
-        }}
-      />
-    </button>
+    />
   );
 }
 
 export default function ProfilePage() {
-  const { user, isAdmin, loading, logout } = useAuth();
-  const router = useRouter();
+  const { user, isAdmin, logout, ready } = useRequireAuth();
+  const { subs, loaded: subsLoaded, error: subsError, unfollow, pending, refresh } = useSubscriptions();
+  const uid = user?.uid || null;
 
   const [profile, setProfile] = useState(null);
-  const [subs, setSubs] = useState(null);
+  const [profileError, setProfileError] = useState(null);
   const [filter, setFilter] = useState('all');
-  const [removing, setRemoving] = useState({});
-  const [error, setError] = useState(null);
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [adminBusy, setAdminBusy] = useState(false);
   const [adminMessage, setAdminMessage] = useState(null);
 
-  useEffect(() => {
-    if (loading) return;
-    if (!user) {
-      router.replace('/');
-      return;
-    }
+  const loadProfile = useCallback(() => {
+    if (!uid) return undefined;
     let cancelled = false;
-    Promise.all([
-      fetch(`/api/users/me?firebaseUid=${encodeURIComponent(user.uid)}`).then((r) => r.json()),
-      fetch(`/api/subscriptions?firebaseUid=${encodeURIComponent(user.uid)}`).then((r) => r.json()),
-    ])
-      .then(([u, s]) => {
+    setProfileError(null);
+    getJson(`/api/users/me?firebaseUid=${encodeURIComponent(uid)}`)
+      .then((d) => {
         if (cancelled) return;
-        setProfile(u.user);
-        setSubs(s.subscriptions || []);
+        if (!d?.user) throw new Error('missing user');
+        setProfile(d.user);
       })
-      .catch((err) => { if (!cancelled) setError(err.message || 'Failed to load profile'); });
+      .catch(() => {
+        if (!cancelled) setProfileError("We couldn't load your profile.");
+      });
     return () => { cancelled = true; };
-  }, [user, loading, router]);
+  }, [uid]);
+
+  useEffect(() => {
+    if (!ready) return undefined;
+    // This page is the source of truth for subscriptions, so re-check them.
+    refresh();
+    return loadProfile();
+  }, [ready, loadProfile, refresh]);
 
   const filteredSubs = useMemo(() => {
-    if (!subs) return [];
     if (filter === 'all') return subs;
     return subs.filter((s) => statusOf(s) === filter);
   }, [subs, filter]);
 
   const counts = useMemo(() => {
-    if (!subs) return { all: 0, airing: 0, complete: 0, hiatus: 0, genres: 0 };
-    const byStatus = { all: subs.length, airing: 0, complete: 0, hiatus: 0 };
+    const byStatus = { all: subs.length, airing: 0, complete: 0, upcoming: 0 };
     const genreSet = new Set();
     for (const s of subs) {
       byStatus[statusOf(s)] += 1;
@@ -114,106 +110,99 @@ export default function ProfilePage() {
     return { ...byStatus, genres: genreSet.size };
   }, [subs]);
 
-  async function unfollow(malId) {
-    if (!user) return;
-    setRemoving((p) => ({ ...p, [malId]: true }));
-    try {
-      const res = await fetch(`/api/subscriptions/${malId}`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseUid: user.uid }),
-      });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.message || `status ${res.status}`);
-      }
-      setSubs((prev) => (prev || []).filter((s) => s.malId !== malId));
-    } catch (err) {
-      setError(err.message || 'Failed to unfollow');
-    } finally {
-      setRemoving((p) => {
-        const c = { ...p }; delete c[malId]; return c;
-      });
-    }
-  }
-
   async function patchPrefs(partial) {
-    if (!user) return;
+    if (!uid || !profile || savingPrefs) return;
+    const previous = profile;
     setSavingPrefs(true);
-    const optimistic = {
+    setProfile({
       ...profile,
       preferences: {
         ...profile.preferences,
         ...partial,
         ...(partial.quietHours
-          ? { quietHours: { ...profile.preferences.quietHours, ...partial.quietHours } }
+          ? { quietHours: { ...profile.preferences?.quietHours, ...partial.quietHours } }
           : {}),
       },
-    };
-    setProfile(optimistic);
+    });
     try {
-      const res = await fetch('/api/users/me', {
+      const d = await getJson('/api/users/me', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseUid: user.uid, preferences: partial }),
+        body: JSON.stringify({ firebaseUid: uid, preferences: partial }),
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.message || 'Save failed');
-      setProfile(d.user);
-    } catch (err) {
-      setError(err.message || 'Failed to save preferences');
+      if (d?.user) setProfile(d.user);
+    } catch {
+      // Put the switch back so the screen matches what is actually saved.
+      setProfile(previous);
+      toast("Couldn't save that setting. Please try again.", { tone: 'red' });
     } finally {
       setSavingPrefs(false);
     }
   }
 
-  async function exportData() {
+  function exportData() {
     if (!profile) return;
     const payload = {
       user: profile,
-      subscriptions: subs || [],
+      subscriptions: subs,
       exportedAt: new Date().toISOString(),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `animephile-${user.uid}.json`;
+    a.download = `animephile-${uid}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+    toast('Export downloaded');
   }
 
   async function runAdminCron() {
-    if (!user) return;
+    if (!uid || adminBusy) return;
     setAdminBusy(true);
     setAdminMessage(null);
     try {
-      const res = await fetch('/api/cron/notify', {
+      const d = await getJson('/api/cron/notify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseUid: user.uid }),
+        body: JSON.stringify({ firebaseUid: uid }),
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.message || `status ${res.status}`);
-      setAdminMessage(`SENT ${d.sent} · FAILED ${d.failed} · MATCHED ${d.matched}`);
+      if (d.skipped) {
+        setAdminMessage(`SKIPPED · ${String(d.reason || d.skipped).toUpperCase()}`);
+      } else {
+        setAdminMessage(`SENT ${d.sent ?? 0} · FAILED ${d.failed ?? 0} · MATCHED ${d.matched ?? 0}`);
+      }
     } catch (err) {
-      setAdminMessage(`ERROR — ${err.message || 'cron failed'}`);
+      setAdminMessage(`ERROR · ${err.message || 'cron failed'}`);
     } finally {
       setAdminBusy(false);
     }
   }
 
-  if (loading || !user) return null;
+  if (!ready) return null;
 
-  if (!profile || !subs) {
+  if (!profile) {
     return (
-      <div className="ink-root paper-bg page-shell" style={{ minHeight: '100vh' }}>
+      <div className="ink-root paper-bg page-shell">
+        <Head>
+          <title>My subscriptions · Animephile</title>
+        </Head>
         <TopNav user={user} logout={logout} />
-        <p className="idx" style={{ padding: 40, textAlign: 'center' }}>
-          {error ? `ERROR — ${error}` : 'LOADING…'}
-        </p>
+        {profileError ? (
+          <div className="page-section">
+            <div className="empty-state">
+              <div className="display" style={{ fontSize: 22 }}>SOMETHING WENT WRONG</div>
+              <p>{profileError} Check your connection and try again.</p>
+              <button type="button" className="btn btn-sm" style={{ marginTop: 16 }} onClick={loadProfile}>
+                TRY AGAIN
+              </button>
+            </div>
+          </div>
+        ) : (
+          <Loading />
+        )}
       </div>
     );
   }
@@ -221,151 +210,111 @@ export default function ProfilePage() {
   const initials = initialsFrom(profile.displayName, profile.email);
   const prefs = profile.preferences || {};
   const isPower = (profile.stats?.emailsSent || 0) > 100;
+  const memberId = profile._id ? String(profile._id).slice(-6).toUpperCase() : '';
 
   const stats = [
     { n: counts.all, l: 'FOLLOWED' },
     { n: profile.stats?.emailsSent ?? 0, l: 'EMAILS SENT' },
     { n: counts.airing, l: 'AIRING NOW' },
     { n: counts.complete, l: 'COMPLETED' },
-    { n: counts.hiatus, l: 'HIATUS' },
+    { n: counts.upcoming, l: 'UPCOMING' },
     { n: counts.genres, l: 'GENRES' },
   ];
 
+  const notifChip = prefs.muted
+    ? 'PAUSED'
+    : prefs.digestFrequency === 'weekly' ? 'EMAIL · WEEKLY'
+    : prefs.digestFrequency === 'daily' ? 'EMAIL · DAILY'
+    : 'EMAIL';
+
+  const prefRows = [
+    {
+      l: 'Email when a new episode airs',
+      on: !prefs.muted,
+      toggle: () => patchPrefs({ muted: !prefs.muted }),
+    },
+    {
+      l: 'Send a weekly digest on Sunday',
+      on: prefs.digestFrequency === 'weekly',
+      toggle: () => patchPrefs({ digestFrequency: prefs.digestFrequency === 'weekly' ? 'per-episode' : 'weekly' }),
+    },
+    {
+      l: 'Notify me about season finales',
+      on: !!prefs.notifyFinales,
+      toggle: () => patchPrefs({ notifyFinales: !prefs.notifyFinales }),
+    },
+    {
+      l: `Quiet hours (${prefs.quietHours?.start || '22:00'} – ${prefs.quietHours?.end || '08:00'})`,
+      on: !!prefs.quietHours?.enabled,
+      toggle: () => patchPrefs({ quietHours: { enabled: !prefs.quietHours?.enabled } }),
+    },
+  ];
+
   return (
-    <div className="ink-root paper-bg page-shell" style={{ minHeight: '100vh' }}>
+    <div className="ink-root paper-bg page-shell">
+      <Head>
+        <title>My subscriptions · Animephile</title>
+      </Head>
       <TopNav user={user} logout={logout} />
 
-      <div
-        className="page-section"
-        style={{
-          borderBottom: '2.5px solid var(--ink)',
-          position: 'relative',
-          overflow: 'hidden',
-        }}
-      >
-        <div
-          className="halftone-fade"
-          style={{ position: 'absolute', inset: 0, opacity: 0.08, pointerEvents: 'none' }}
-        />
-        <div
-          className="grid-stack-sm"
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'auto 1fr auto',
-            gap: 'clamp(16px, 4vw, 32px)',
-            alignItems: 'center',
-            position: 'relative',
-          }}
-        >
-          <div style={{ position: 'relative' }}>
-            <div
-              style={{
-                width: 'clamp(96px, 22vw, 160px)', height: 'clamp(96px, 22vw, 160px)', borderRadius: 999,
-                background: 'var(--vermilion)', color: 'var(--paper)',
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-                fontFamily: 'Anton, sans-serif', fontSize: 'clamp(42px, 10vw, 78px)',
-                border: '2.5px solid var(--ink)', boxShadow: '6px 6px 0 var(--ink)',
-              }}
-            >
-              {initials}
-            </div>
-            <Stamp
-              size={60}
-              fontSize={22}
-              rotate={14}
-              style={{ position: 'absolute', bottom: -8, right: -16 }}
-            >
+      <header className="page-hero">
+        <div className="halftone-fade" />
+        <div className="profile-hero-grid">
+          <div className="profile-avatar reveal">
+            <div className="profile-avatar-disc">{initials}</div>
+            <Stamp size={60} fontSize={22} rotate={14} className="stamp-in">
               会員
             </Stamp>
           </div>
 
-          <div>
+          <div className="reveal" style={{ minWidth: 0, '--i': 1 }}>
             <div className="idx" style={{ marginBottom: 8 }}>
-              — READER PROFILE · MEMBER {profile._id?.toString().slice(-6).toUpperCase() || ''}
+              — READER PROFILE{memberId ? ` · MEMBER ${memberId}` : ''}
             </div>
-            <div className="display" style={{ fontSize: 'clamp(32px, 8vw, 64px)', lineHeight: 0.85, wordBreak: 'break-word' }}>
+            <h1 className="display" style={{ fontSize: 'clamp(32px, 6vw, 64px)', lineHeight: 0.9, overflowWrap: 'anywhere' }}>
               {(profile.displayName || profile.email || 'User').toUpperCase()}
-            </div>
-            <div className="jp" style={{ fontSize: 18, color: 'var(--muted)', marginTop: 6 }}>
+            </h1>
+            <div style={{ fontSize: 16, color: 'var(--muted)', marginTop: 8, overflowWrap: 'anywhere' }}>
               {profile.email}
             </div>
-            <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+            <div className="chip-row" style={{ marginTop: 14 }}>
               <span className="chip">JOINED {formatJoined(profile.createdAt)}</span>
-              {isPower && <span className="chip chip-ink">⭐ POWER USER</span>}
-              <span className="chip chip-red">{counts.all} SUBSCRIPTIONS</span>
+              {isPower && <span className="chip chip-ink">★ POWER USER</span>}
+              <span className="chip chip-red">
+                {counts.all} SUBSCRIPTION{counts.all === 1 ? '' : 'S'}
+              </span>
               {isAdmin && <span className="chip chip-ink">ADMIN</span>}
             </div>
           </div>
 
-          <div
-            className="mobile-stats-grid"
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(3, 1fr)',
-              gap: 0,
-              border: '1.5px solid var(--ink)',
-              background: 'var(--paper)',
-              width: '100%',
-            }}
-          >
-            {stats.map((s, i) => (
-              <div
-                key={s.l}
-                style={{
-                  padding: 'clamp(10px, 2vw, 16px) clamp(10px, 2vw, 22px)',
-                  textAlign: 'center',
-                  borderRight: i % 3 !== 2 ? '1.5px solid var(--ink)' : 'none',
-                  borderBottom: i < 3 ? '1.5px solid var(--ink)' : 'none',
-                  minWidth: 0,
-                }}
-              >
-                <div className="display" style={{ fontSize: 'clamp(22px, 5vw, 32px)', color: 'var(--vermilion)' }}>
-                  {s.n}
-                </div>
+          <div className="stat-grid cols-3 profile-stats reveal" style={{ '--i': 2 }}>
+            {stats.map((s) => (
+              <div key={s.l} className="stat-cell stat-cell-center">
+                <div className="display accent" style={{ fontSize: 'clamp(22px, 3.4vw, 32px)' }}>{s.n}</div>
                 <div className="idx" style={{ marginTop: 4, fontSize: 9 }}>{s.l}</div>
               </div>
             ))}
           </div>
         </div>
+      </header>
+
+      <div className="filter-bar" role="group" aria-label="Filter subscriptions">
+        <span className="idx">FILTER:</span>
+        {FILTERS.map((f) => (
+          <button
+            key={f.id}
+            type="button"
+            className={`tab-btn${filter === f.id ? ' is-active' : ''}`}
+            aria-pressed={filter === f.id}
+            onClick={() => setFilter(f.id)}
+          >
+            {f.label}
+            <span className="tab-count">{counts[f.id]}</span>
+          </button>
+        ))}
       </div>
 
-      <div
-        style={{
-          padding: 'clamp(14px, 3vw, 20px) clamp(16px, 4vw, 28px)',
-          borderBottom: '1.5px solid var(--ink)',
-          background: 'var(--paper-2)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 18,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span className="idx">FILTER:</span>
-          {FILTERS.map((f) => {
-            const active = filter === f.id;
-            return (
-              <button
-                key={f.id}
-                type="button"
-                className="btn"
-                onClick={() => setFilter(f.id)}
-                style={{
-                  padding: '8px 12px',
-                  fontSize: 11,
-                  background: active ? 'var(--ink)' : 'var(--paper)',
-                  color: active ? 'var(--paper)' : 'var(--ink)',
-                }}
-              >
-                {f.label} · {counts[f.id]}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div style={{ padding: 'clamp(16px, 4vw, 28px)' }}>
+      <main className="page-section-tight">
         <SectionHeader
           idx="01"
           kicker="EVERYTHING YOU FOLLOW"
@@ -373,50 +322,53 @@ export default function ProfilePage() {
           jp="購読中"
         />
 
-        {filteredSubs.length === 0 ? (
-          <div
-            style={{
-              border: '1.5px dashed var(--ink)',
-              background: 'var(--paper)',
-              padding: 48,
-              textAlign: 'center',
-            }}
-          >
-            <div className="display" style={{ fontSize: 24 }}>
-              NOTHING HERE YET
-              <span className="jp" style={{ fontSize: 20, color: 'var(--muted)', marginLeft: 12 }}>。</span>
-            </div>
-            <p style={{ marginTop: 12, color: 'var(--muted)' }}>
-              {filter === 'all'
-                ? 'Browse the home page and click Follow on something.'
-                : 'No subscriptions match this filter.'}
-            </p>
-            {filter === 'all' && (
-              <Link href="/" className="btn btn-primary" style={{ marginTop: 18 }}>
-                BROWSE HOME →
-              </Link>
-            )}
-          </div>
-        ) : (
-          <div style={{ border: '1.5px solid var(--ink)', background: 'var(--paper)' }}>
-            <div
-              className="subs-header-sm"
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '100px 2.5fr 1fr 1.4fr 1fr auto',
-                alignItems: 'center',
-                padding: '12px 18px',
-                background: 'var(--ink)',
-                color: 'var(--paper)',
-                gap: 16,
-              }}
+        {subsError && subs.length === 0 && (
+          <p className="error-note" role="alert">
+            We couldn&apos;t load your subscriptions.{' '}
+            <button
+              type="button"
+              onClick={refresh}
+              style={{ background: 'none', border: 'none', padding: 0, color: 'inherit', textDecoration: 'underline', cursor: 'pointer', font: 'inherit' }}
             >
-              <div className="mono" style={{ fontSize: 10, letterSpacing: '0.1em' }}>POSTER</div>
-              <div className="mono" style={{ fontSize: 10, letterSpacing: '0.1em' }}>TITLE</div>
-              <div className="mono" style={{ fontSize: 10, letterSpacing: '0.1em' }}>STATUS</div>
-              <div className="mono" style={{ fontSize: 10, letterSpacing: '0.1em' }}>BROADCAST</div>
-              <div className="mono" style={{ fontSize: 10, letterSpacing: '0.1em' }}>NOTIFS</div>
-              <div className="mono" style={{ fontSize: 10, letterSpacing: '0.1em' }}>ACTIONS</div>
+              Try again
+            </button>
+          </p>
+        )}
+
+        {!subsLoaded ? (
+          <Loading />
+        ) : filteredSubs.length === 0 ? (
+          !subsError && (
+            <div className="empty-state">
+              <div className="display" style={{ fontSize: 24 }}>
+                NOTHING HERE YET
+                <span className="jp" style={{ fontSize: 20, color: 'var(--muted)', marginLeft: 12 }}>。</span>
+              </div>
+              <p>
+                {filter === 'all'
+                  ? 'Browse the home page and hit Follow on a show to start getting episode alerts.'
+                  : 'None of your subscriptions match this filter.'}
+              </p>
+              {filter === 'all' ? (
+                <Link href="/" className="btn btn-primary" style={{ marginTop: 18 }}>
+                  BROWSE HOME →
+                </Link>
+              ) : (
+                <button type="button" className="btn btn-sm" style={{ marginTop: 18 }} onClick={() => setFilter('all')}>
+                  SHOW ALL
+                </button>
+              )}
+            </div>
+          )
+        ) : (
+          <div className="subs-table fade-in">
+            <div className="subs-head" aria-hidden="true">
+              <div>POSTER</div>
+              <div>TITLE</div>
+              <div>STATUS</div>
+              <div>BROADCAST</div>
+              <div className="subs-col-notifs">NOTIFS</div>
+              <div className="subs-col-actions">ACTIONS</div>
             </div>
 
             {filteredSubs.map((s, i) => {
@@ -424,111 +376,72 @@ export default function ProfilePage() {
               const status = statusOf(s);
               const statusColor =
                 status === 'airing' ? 'var(--vermilion)'
-                : status === 'hiatus' ? 'var(--muted)'
+                : status === 'upcoming' ? 'var(--muted)'
                 : 'var(--ink)';
-              const statusLabel = status.toUpperCase();
-              const broadcast = a.broadcast?.string || '—';
-              const cover = getPosterUrl(a);
-              const isRemoving = !!removing[s.malId];
-              const notifChip = prefs.muted
-                ? 'PAUSED'
-                : prefs.digestFrequency === 'weekly' ? 'EMAIL · WEEKLY'
-                : prefs.digestFrequency === 'daily' ? 'EMAIL · DAILY'
-                : 'EMAIL';
+              const title = a.titleEnglish || a.title || s.animeTitle;
+              const isRemoving = !!pending[s.malId];
+              const followed = formatFollowed(s.createdAt);
 
               return (
                 <Link
-                  key={s._id || s.malId}
+                  key={s.malId}
                   href={`/anime/${s.malId}`}
-                  className="subs-row-sm"
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: '100px 2.5fr 1fr 1.4fr 1fr auto',
-                    alignItems: 'center',
-                    padding: '14px 18px',
-                    gap: 16,
-                    borderBottom: i < filteredSubs.length - 1 ? '1.5px solid var(--paper-3)' : 'none',
-                    background: i % 2 === 0 ? 'var(--paper)' : 'var(--paper-2)',
-                    color: 'inherit',
-                    textDecoration: 'none',
-                  }}
+                  className={`subs-row row-link${isRemoving ? ' is-removing' : ''}`}
                 >
-                  <div className="subs-card-main" style={{ display: 'contents' }}>
-                    <div style={{ width: 70, height: 96, position: 'relative' }}>
-                      <PosterPlaceholder
-                        title={(a.titleEnglish || a.title || s.animeTitle || '').split(/[:×]/)[0].trim().slice(0, 12)}
-                        jp={(a.titleJapanese || '').slice(0, 1)}
-                        w={70}
-                        h={96}
-                        variant={i % 2 ? 'halftone' : 'stripes'}
-                        imageUrl={cover}
-                      />
-                    </div>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 700, fontSize: 15, lineHeight: 1.1 }}>
-                        {a.titleEnglish || a.title || s.animeTitle}
-                      </div>
-                      {a.titleJapanese && (
-                        <div className="jp" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
-                          {a.titleJapanese}
-                        </div>
-                      )}
-                      <div className="idx" style={{ marginTop: 6 }}>
-                        {(a.genres || []).slice(0, 2).map((g) => g.toUpperCase()).join(' · ') || '—'}
-                      </div>
-                      <div className="idx" style={{ marginTop: 2, color: 'var(--muted)' }}>
-                        {formatFollowed(s.createdAt)}
-                      </div>
-                    </div>
+                  <div className="subs-row-poster">
+                    <PosterPlaceholder
+                      title={(title || '').split(/[:×]/)[0].trim().slice(0, 12)}
+                      jp={(a.titleJapanese || '').slice(0, 1)}
+                      variant={i % 2 ? 'halftone' : 'stripes'}
+                      imageUrl={getPosterUrl(a)}
+                      alt=""
+                    />
                   </div>
-                  <div>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <span style={{ width: 8, height: 8, background: statusColor, borderRadius: 999 }} />
-                      <span
-                        className="mono"
-                        style={{ fontSize: 11, fontWeight: 700, color: statusColor }}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: 15, lineHeight: 1.2, overflowWrap: 'anywhere' }}>{title}</div>
+                    {a.titleJapanese && (
+                      <div className="jp" lang="ja" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                        {a.titleJapanese}
+                      </div>
+                    )}
+                    <div className="idx" style={{ marginTop: 6 }}>
+                      {(a.genres || []).slice(0, 2).map((g) => g.toUpperCase()).join(' · ') || '—'}
+                    </div>
+                    {followed && <div className="idx" style={{ marginTop: 2 }}>{followed}</div>}
+                  </div>
+                  <div className="subs-row-meta">
+                    <div>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <span style={{ width: 8, height: 8, background: statusColor, borderRadius: 999 }} />
+                        <span className="mono" style={{ fontSize: 11, fontWeight: 700, color: statusColor }}>
+                          {status.toUpperCase()}
+                        </span>
+                      </div>
+                      {a.episodes ? (
+                        <div className="mono" style={{ fontSize: 11, marginTop: 4 }}>{a.episodes} EPS</div>
+                      ) : null}
+                    </div>
+                    <div style={{ fontSize: 13, fontWeight: 600, minWidth: 0 }}>
+                      {a.broadcast?.string && a.broadcast.string !== 'Unknown' ? a.broadcast.string : '—'}
+                    </div>
+                    <div className="subs-col-notifs">
+                      <span className={`chip ${prefs.muted ? '' : 'chip-ink'}`}>{notifChip}</span>
+                    </div>
+                    <div className="subs-col-actions">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-danger"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          unfollow(s.malId);
+                        }}
+                        disabled={isRemoving}
+                        aria-label={`Unfollow ${title}`}
                       >
-                        {statusLabel}
-                      </span>
+                        {isRemoving ? 'REMOVING…' : 'REMOVE'}
+                      </button>
                     </div>
-                    {a.episodes && (
-                      <div className="mono" style={{ fontSize: 11, marginTop: 4 }}>
-                        {a.episodes} EPS
-                      </div>
-                    )}
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>{broadcast}</div>
-                    {status === 'airing' && (
-                      <div className="idx" style={{ color: 'var(--vermilion)', marginTop: 2 }}>
-                        ● ONGOING
-                      </div>
-                    )}
-                  </div>
-                  <div>
-                    <span className={`chip ${notifChip === 'PAUSED' ? '' : 'chip-ink'}`}>
-                      {notifChip === 'PAUSED' ? '⏸ PAUSED' : `✉ ${notifChip}`}
-                    </span>
-                  </div>
-                  <div className="subs-card-actions" style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        unfollow(s.malId);
-                      }}
-                      disabled={isRemoving}
-                      style={{
-                        padding: '8px 10px',
-                        fontSize: 10,
-                        background: 'var(--vermilion)',
-                        color: 'var(--paper)',
-                      }}
-                    >
-                      {isRemoving ? '…' : 'REMOVE'}
-                    </button>
                   </div>
                 </Link>
               );
@@ -536,122 +449,62 @@ export default function ProfilePage() {
           </div>
         )}
 
-        <div className="grid-2-stack-sm" style={{ marginTop: 32, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 18 }}>
-          <div
-            className="shadow-hard"
-            style={{
-              border: '1.5px solid var(--ink)',
-              background: 'var(--paper)',
-              padding: 22,
-            }}
-          >
+        <div className="settings-grid">
+          <section className="panel shadow-hard">
             <div className="idx" style={{ marginBottom: 8 }}>— SETTINGS · GLOBAL DEFAULTS</div>
-            <div className="display" style={{ fontSize: 26, marginBottom: 16 }}>
-              NOTIFICATION PREFERENCES
-            </div>
-            {[
-              { l: 'Email when a new episode airs', on: !prefs.muted, toggle: () => patchPrefs({ muted: !prefs.muted }) },
-              {
-                l: 'Send a weekly digest on Sunday',
-                on: prefs.digestFrequency === 'weekly',
-                toggle: () => patchPrefs({ digestFrequency: prefs.digestFrequency === 'weekly' ? 'per-episode' : 'weekly' }),
-              },
-              {
-                l: 'Notify me about season finales',
-                on: !!prefs.notifyFinales,
-                toggle: () => patchPrefs({ notifyFinales: !prefs.notifyFinales }),
-              },
-              {
-                l: `Quiet hours (${prefs.quietHours?.start || '22:00'} – ${prefs.quietHours?.end || '08:00'})`,
-                on: !!prefs.quietHours?.enabled,
-                toggle: () =>
-                  patchPrefs({
-                    quietHours: { enabled: !prefs.quietHours?.enabled },
-                  }),
-              },
-            ].map((p, i) => (
-              <div
-                key={p.l}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  padding: '12px 0',
-                  borderBottom: i < 3 ? '1px dashed var(--ink)' : 'none',
-                }}
-              >
-                <span style={{ fontSize: 14 }}>{p.l}</span>
-                <Toggle on={p.on} onClick={p.toggle} disabled={savingPrefs} />
+            <h2 className="display panel-title">NOTIFICATION PREFERENCES</h2>
+            {prefRows.map((p) => (
+              <div key={p.l} className="pref-row">
+                <span>{p.l}</span>
+                <Toggle on={p.on} onClick={p.toggle} disabled={savingPrefs} label={p.l} />
               </div>
             ))}
-          </div>
+          </section>
 
-          <div
-            style={{
-              border: '1.5px solid var(--ink)',
-              background: 'var(--paper-2)',
-              padding: 22,
-            }}
-          >
-            <div className="idx" style={{ marginBottom: 8 }}>— DANGER ZONE · IRREVERSIBLE</div>
-            <div className="display" style={{ fontSize: 26, marginBottom: 16 }}>ACCOUNT</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <button type="button" className="btn" onClick={exportData} style={{ alignSelf: 'flex-start' }}>
+          <section className="panel panel-warm">
+            <div className="idx" style={{ marginBottom: 8 }}>— ACCOUNT · YOUR DATA</div>
+            <h2 className="display panel-title">ACCOUNT</h2>
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 14 }}>
+              <button type="button" className="btn" onClick={exportData}>
                 EXPORT MY DATA (.JSON)
               </button>
               <button
                 type="button"
                 className="btn"
-                style={{ alignSelf: 'flex-start' }}
-                onClick={() => alert('Bulk unfollow is coming soon. For now, remove rows individually.')}
+                onClick={() => toast("Bulk unfollow isn't available yet. Remove series one at a time for now.")}
               >
                 UNFOLLOW EVERYTHING
               </button>
             </div>
-            <div className="bubble bubble-up" style={{ marginTop: 18, background: 'var(--paper)' }}>
-              This action can&apos;t be undone. We&apos;ll send a confirmation email before anything is wiped.
+            <div className="bubble bubble-plain" style={{ marginTop: 20, fontWeight: 500 }}>
+              Removing a series stops its emails straight away. You can follow it again any time.
             </div>
-          </div>
+          </section>
         </div>
 
         {isAdmin && (
-          <div
-            style={{
-              marginTop: 32,
-              border: '1.5px solid var(--ink)',
-              background: 'var(--ink)',
-              color: 'var(--paper)',
-              padding: 22,
-            }}
-          >
-            <div className="idx" style={{ color: 'var(--vermilion)', marginBottom: 8 }}>
+          <section className="panel panel-ink" style={{ marginTop: 32 }}>
+            <div className="idx accent" style={{ marginBottom: 8 }}>
               — ADMIN · MANUAL CRON TRIGGER
             </div>
-            <div className="display" style={{ fontSize: 26, marginBottom: 16 }}>
-              SEND TODAY&apos;S NOTIFICATIONS
-            </div>
-            <p style={{ fontSize: 13, color: 'var(--paper-3)', marginBottom: 16, maxWidth: 600 }}>
-              Fires the same job Vercel Cron runs daily at 09:00 UTC. Idempotent — won&apos;t double-send to anyone already
-              notified today.
+            <h2 className="display panel-title">SEND TODAY&apos;S NOTIFICATIONS</h2>
+            <p style={{ fontSize: 13, color: 'var(--paper-3)', margin: '0 0 16px', maxWidth: 600, lineHeight: 1.5 }}>
+              Fires the same job Vercel Cron runs daily at 09:00 UTC. Safe to run twice: nobody already
+              notified today gets a second email.
             </p>
             <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={runAdminCron}
-                disabled={adminBusy}
-              >
+              <button type="button" className="btn btn-primary" onClick={runAdminCron} disabled={adminBusy}>
                 {adminBusy ? 'RUNNING…' : 'TRIGGER NOTIFY'}
               </button>
               {adminMessage && (
-                <span className="mono" style={{ fontSize: 12, color: 'var(--paper-3)' }}>
+                <span className="mono" role="status" style={{ fontSize: 12, color: 'var(--paper-3)' }}>
                   {adminMessage}
                 </span>
               )}
             </div>
-          </div>
+          </section>
         )}
-      </div>
+      </main>
     </div>
   );
 }

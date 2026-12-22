@@ -2,64 +2,32 @@ import Link from 'next/link';
 
 export default function SectionHeader({ idx, title, jp, kicker, action, actionHref }) {
   return (
-    <div
-      className="section-header-sm"
-      style={{
-        display: 'flex',
-        alignItems: 'flex-end',
-        justifyContent: 'space-between',
-        marginBottom: 18,
-        gap: 24,
-      }}
-    >
-      <div className="section-header-main" style={{ display: 'flex', alignItems: 'flex-end', gap: 16, minWidth: 0 }}>
+    <div className="section-header">
+      <div className="section-header-main">
         {idx && (
-          <div
-            className="display"
-            style={{ fontSize: 'clamp(36px, 8vw, 64px)', color: 'var(--vermilion)', lineHeight: 0.8 }}
-          >
+          <div className="display section-header-idx" aria-hidden="true">
             {idx}
           </div>
         )}
-        <div>
+        <div style={{ minWidth: 0 }}>
           {kicker && <div className="idx" style={{ marginBottom: 6 }}>— {kicker}</div>}
-          <div className="display" style={{ fontSize: 'clamp(24px, 5.5vw, 38px)', lineHeight: 0.9 }}>
+          <h2 className="display section-header-title">
             {title}
             {jp && (
-              <span
-                className="jp"
-                style={{
-                  fontSize: 22,
-                  color: 'var(--muted)',
-                  marginLeft: 14,
-                  fontWeight: 400,
-                  textTransform: 'none',
-                }}
-              >
+              <span className="jp section-header-jp" lang="ja">
                 {jp}
               </span>
             )}
-          </div>
+          </h2>
         </div>
       </div>
       {action && (
         actionHref ? (
-          <Link
-            href={actionHref}
-            className="idx"
-            style={{
-              borderBottom: '1.5px solid var(--ink)',
-              paddingBottom: 2,
-              color: 'inherit',
-              textDecoration: 'none',
-            }}
-          >
+          <Link href={actionHref} className="idx text-link">
             {action} →
           </Link>
         ) : (
-          <div className="idx" style={{ borderBottom: '1.5px solid var(--ink)', paddingBottom: 2 }}>
-            {action} →
-          </div>
+          <div className="idx">{action}</div>
         )
       )}
     </div>

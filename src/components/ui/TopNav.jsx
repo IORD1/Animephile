@@ -7,7 +7,7 @@ import SearchBar from './SearchBar';
 import { useNavCounts } from '@/lib/useNavCounts';
 
 const NAV_ITEMS = [
-  { id: 'home', label: 'Discover', href: '/', match: (p) => p === '/' },
+  { id: 'home', label: 'Discover', href: '/', match: (p) => p === '/' || p === '/today' || p === '/top' },
   { id: 'subs', label: 'My Subs', href: '/profile', match: (p) => p === '/profile' || p === '/following' },
   { id: 'inbox', label: 'Inbox', href: '/inbox', match: (p) => p.startsWith('/inbox') },
   { id: 'search', label: 'Search', href: '/search', match: (p) => p.startsWith('/search') },
@@ -30,98 +30,49 @@ export default function TopNav({ user, logout, searchEnabled = true }) {
       if (event.key === 'Escape') setDrawerOpen(false);
     }
     window.addEventListener('keydown', onKeyDown);
+    const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = '';
+      document.body.style.overflow = previousOverflow;
     };
   }, [drawerOpen]);
 
-  const quickSearchHref = searchEnabled ? '/search' : '/profile';
+  function countFor(id) {
+    if (id === 'subs') return counts.subs;
+    if (id === 'inbox') return counts.unread;
+    return null;
+  }
 
   return (
-    <div style={{ borderBottom: '2.5px solid var(--ink)', background: 'var(--paper)' }}>
-      <div
-        className="topnav-row-sm"
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          padding: '14px 28px',
-          gap: 28,
-        }}
-      >
+    <header className="topnav">
+      <div className="topnav-row">
         <Logo />
-        <div className="topnav-desktop-sm" style={{ width: 1.5, height: 32, background: 'var(--ink)' }} />
-        <nav className="topnav-desktop-sm" style={{ display: 'flex', gap: 'clamp(12px, 3vw, 22px)', flex: 1, flexWrap: 'wrap' }}>
+        <div className="topnav-divider" aria-hidden="true" />
+        <nav className="topnav-links" aria-label="Primary">
           {NAV_ITEMS.map((it) => {
             const active = it.match(router.pathname);
-            const count =
-              it.id === 'subs' ? counts.subs
-              : it.id === 'inbox' ? counts.unread
-              : null;
-            const itemStyle = {
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              fontWeight: 600,
-              fontSize: 13,
-              textTransform: 'uppercase',
-              letterSpacing: '0.06em',
-              color: active ? 'var(--ink)' : 'var(--muted)',
-              borderBottom: active ? '2.5px solid var(--vermilion)' : '2.5px solid transparent',
-              paddingBottom: 4,
-              textDecoration: 'none',
-              opacity: it.comingSoon ? 0.45 : 1,
-              cursor: it.comingSoon ? 'not-allowed' : 'pointer',
-            };
-            const inner = (
-              <>
-                {it.label}
-                {count != null && count > 0 && (
-                  <span
-                    style={{
-                      background: active ? 'var(--vermilion)' : 'var(--ink)',
-                      color: 'var(--paper)',
-                      fontSize: 10,
-                      padding: '1px 6px',
-                      fontFamily: 'JetBrains Mono, monospace',
-                    }}
-                  >
-                    {count}
-                  </span>
-                )}
-              </>
-            );
-            if (it.comingSoon) {
-              return (
-                <span key={it.id} style={itemStyle} title="Coming soon">
-                  {inner}
-                </span>
-              );
-            }
+            const count = countFor(it.id);
             return (
-              <Link key={it.id} href={it.href} style={itemStyle}>
-                {inner}
+              <Link
+                key={it.id}
+                href={it.href}
+                className={`nav-link${active ? ' is-active' : ''}`}
+                aria-current={active ? 'page' : undefined}
+              >
+                {it.label}
+                {count != null && count > 0 && <span className="nav-count mono">{count}</span>}
               </Link>
             );
           })}
         </nav>
-        <div className="topnav-desktop-sm" style={{ display: 'flex' }}>
+        <div className="topnav-search">
           <SearchBar enabled={searchEnabled} />
         </div>
-        <div className="topnav-desktop-sm" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Link
-            href="/profile"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 10,
-              textDecoration: 'none',
-              color: 'inherit',
-            }}
-          >
+        <div className="topnav-user">
+          <Link href="/profile" className="topnav-profile">
             <Avatar initials={initials} />
-            <div className="topnav-name-sm">
+            <div className="topnav-name">
               <div style={{ fontWeight: 700, fontSize: 13 }}>{firstName}</div>
               <div className="mono" style={{ fontSize: 9, color: 'var(--muted)' }}>
                 VIEW PROFILE →
@@ -129,114 +80,111 @@ export default function TopNav({ user, logout, searchEnabled = true }) {
             </div>
           </Link>
           {logout && (
-            <button
-              onClick={logout}
-              className="btn btn-ghost"
-              style={{ padding: '6px 10px', fontSize: 10 }}
-              type="button"
-            >
+            <button onClick={logout} className="btn btn-ghost btn-xs" type="button">
               LOGOUT
             </button>
           )}
         </div>
-        <div className="mobile-only topnav-search-trigger-sm" style={{ display: 'none', marginLeft: 'auto' }}>
-          <Link
-            href={quickSearchHref}
-            className="hamburger-btn"
-            aria-label={searchEnabled ? 'Open search' : 'Open profile'}
-            style={{ textDecoration: 'none', color: 'inherit' }}
-          >
-            <span className="mono" style={{ fontSize: 10 }}>{searchEnabled ? 'SRCH' : 'ME'}</span>
+
+        <div className="topnav-mobile">
+          <Link href="/search" className="icon-btn" aria-label="Search">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <line x1="21" y1="21" x2="16.5" y2="16.5" />
+            </svg>
           </Link>
+          <button
+            type="button"
+            className={`icon-btn hamburger${drawerOpen ? ' is-open' : ''}`}
+            aria-label={drawerOpen ? 'Close menu' : 'Open menu'}
+            aria-expanded={drawerOpen}
+            aria-controls="mobile-menu"
+            onClick={() => setDrawerOpen((open) => !open)}
+          >
+            <span className="hamburger-bars" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            {counts.unread > 0 && <span className="icon-btn-dot" aria-hidden="true" />}
+          </button>
         </div>
-        <button
-          type="button"
-          className="mobile-only hamburger-btn"
-          aria-label={drawerOpen ? 'Close menu' : 'Open menu'}
-          aria-expanded={drawerOpen}
-          onClick={() => setDrawerOpen((open) => !open)}
-          style={{ display: 'none' }}
-        >
-          <span style={{ display: 'grid', gap: 4 }}>
-            <span style={{ display: 'block', width: 16, height: 1.5, background: 'var(--ink)' }} />
-            <span style={{ display: 'block', width: 16, height: 1.5, background: 'var(--ink)' }} />
-            <span style={{ display: 'block', width: 16, height: 1.5, background: 'var(--ink)' }} />
-          </span>
-        </button>
       </div>
+
       <div
-        className={`mobile-only drawer-overlay ${drawerOpen ? 'open' : ''}`}
+        className={`drawer-overlay${drawerOpen ? ' open' : ''}`}
         onClick={() => setDrawerOpen(false)}
-        aria-hidden={!drawerOpen}
+        aria-hidden="true"
       />
       <aside
-        className={`mobile-only drawer-panel ${drawerOpen ? 'open' : ''}`}
+        id="mobile-menu"
+        className={`drawer-panel${drawerOpen ? ' open' : ''}`}
         aria-hidden={!drawerOpen}
+        aria-label="Menu"
       >
-        <div style={{ padding: '20px 18px 28px' }}>
+        <div className="drawer-inner">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
             <Logo href="/" />
             <button
               type="button"
-              className="hamburger-btn"
+              className="icon-btn"
               onClick={() => setDrawerOpen(false)}
               aria-label="Close menu"
             >
-              <span className="display" style={{ fontSize: 18, lineHeight: 1 }}>×</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+                <line x1="5" y1="5" x2="19" y2="19" />
+                <line x1="19" y1="5" x2="5" y2="19" />
+              </svg>
             </button>
           </div>
 
           <div style={{ marginTop: 18 }}>
-            <SearchBar enabled={searchEnabled} wide />
+            <SearchBar enabled={searchEnabled} wide shortcut={false} />
           </div>
 
-          <div style={{ marginTop: 18, borderTop: '1.5px solid var(--ink)' }}>
+          <nav className="drawer-links" aria-label="Menu">
             {NAV_ITEMS.map((it) => {
               const active = it.match(router.pathname);
-              const count =
-                it.id === 'subs' ? counts.subs
-                : it.id === 'inbox' ? counts.unread
-                : null;
-
+              const count = countFor(it.id);
               return (
                 <Link
                   key={it.id}
                   href={it.href}
-                  className="drawer-nav-link"
-                  style={{
-                    color: active ? 'var(--ink)' : 'var(--ink-2)',
-                    fontWeight: active ? 800 : 600,
-                  }}
+                  className={`drawer-nav-link${active ? ' is-active' : ''}`}
+                  aria-current={active ? 'page' : undefined}
                 >
-                  <span style={{ textTransform: 'uppercase', letterSpacing: '0.08em', fontSize: 13 }}>
-                    {it.label}
-                  </span>
+                  <span className="drawer-nav-label">{it.label}</span>
                   {count != null && count > 0 ? (
                     <span className="chip chip-ink">{count}</span>
                   ) : (
-                    <span className="idx">OPEN</span>
+                    <span className="idx" aria-hidden="true">→</span>
                   )}
                 </Link>
               );
             })}
 
-            <Link href="/profile" className="drawer-nav-link" style={{ color: 'inherit' }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Link href="/profile" className="drawer-nav-link">
+              <span style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                 <Avatar initials={initials} />
-                <span>
-                  <div style={{ fontWeight: 700, fontSize: 13 }}>{firstName}</div>
-                  <div className="idx">PROFILE</div>
+                <span style={{ minWidth: 0 }}>
+                  <span style={{ display: 'block', fontWeight: 700, fontSize: 13 }}>{firstName}</span>
+                  <span
+                    className="idx"
+                    style={{ display: 'block', textTransform: 'none', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  >
+                    {user?.email}
+                  </span>
                 </span>
               </span>
-              <span className="idx">VIEW</span>
+              <span className="idx" aria-hidden="true">→</span>
             </Link>
-          </div>
+          </nav>
 
           {logout && (
             <button
               onClick={logout}
-              className="btn"
-              style={{ width: '100%', justifyContent: 'center', marginTop: 20 }}
+              className="btn btn-block"
+              style={{ marginTop: 20 }}
               type="button"
             >
               LOGOUT
@@ -244,6 +192,6 @@ export default function TopNav({ user, logout, searchEnabled = true }) {
           )}
         </div>
       </aside>
-    </div>
+    </header>
   );
 }
