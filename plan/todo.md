@@ -100,8 +100,8 @@ Deferred / follow-up:
   design pass. `src/lib/email-templates.js` still uses the previous
   dark-theme HTML.
 - Bulk actions on `/profile` (Pause notifs, Unfollow selected,
-  Unfollow everything, Delete account) — UI is wired, handlers stub
-  with `alert()` until real flows land.
+  Unfollow everything) — only "Unfollow everything" is still shown; it
+  tells the user it isn't available yet (toast) until the real flow lands.
 - Cron honoring `notifyFinales` and `quietHours` — schema + UI exist,
   but the cron currently sends regardless. Hobby-tier cron is daily so
   quietHours can't be honored exactly anyway; revisit on Pro.
@@ -110,27 +110,32 @@ Deferred / follow-up:
 
 ## 🐛 UI polish — reported 2026-04-29
 
-- [ ] **Hover state hides button text.** Buttons (most visibly the Follow
+- [x] **Hover state hides button text.** Buttons (most visibly the Follow
       button) flip background to black on hover, but the text is also
       black so it disappears. Either invert text to paper on hover, or
       change the hover background.
-- [ ] **Whole card should be clickable.** On home cards (Top Rated, Buzz
+- [x] **Whole card should be clickable.** On home cards (Top Rated, Buzz
       Today, etc.), only the poster image navigates. Clicking the card
       body / title / metadata does nothing. Make the entire card act as
       the link — same destination as clicking the image.
-- [ ] **`Cmd/Ctrl-K` is hijacked by the browser.** We advertise the
+- [x] **`Cmd/Ctrl-K` is hijacked by the browser.** We advertise the
       shortcut inside the search bar placeholder, but it currently
       opens Chrome's address bar instead of focusing our search.
       Bind a global `keydown` listener that calls `preventDefault()`
       and focuses the search input (or routes to `/search`).
-- [ ] **Danger-zone callout arrow points the wrong way.** In `/profile`
+- [x] **Danger-zone callout arrow points the wrong way.** In `/profile`
       account section, the "these actions can't be undone" warning box
       has a corner arrow pointing down; it should point up (toward the
       buttons it's annotating).
-- [ ] **Remove "Delete my account" button.** Keep the danger-zone warning
+- [x] **Remove "Delete my account" button.** Keep the danger-zone warning
       so it now annotates the "Unfollow all" button only. Drop the
       delete-account action and any wiring around it.
-- [ ] **Login page underline gap.** On the login page, the SVG underline
+- [x] **Login page underline gap.** On the login page, the SVG underline
       under the "NEVER MISS AN EPISODE" headline sits too far below the
       red `EPISODE` word. Tighten the vertical gap between the red
       text and the underline stroke.
+
+All six fixed in the `polish-pass` branch (2026-12-22): buttons lift on hover
+instead of inverting, every home card is a single link, `Cmd/Ctrl-K` focuses
+the visible search field, the account note is a plain box under the buttons,
+"Delete my account" is gone, and the login underline is tied to the headline.
