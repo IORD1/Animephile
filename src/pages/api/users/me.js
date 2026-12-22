@@ -1,68 +1,69 @@
 import { getUsers } from '@/lib/db/collections';
-
-const ADMIN_EMAILS = (process.env.NEXT_PUBLIC_ADMIN_EMAILS || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
-
-export const DEFAULT_PREFERENCES = {
-  muted: false,
-  preferredNotificationTime: '09:00',
-  timezone: 'Asia/Kolkata',
-  digestFrequency: 'per-episode',
-  notifyFinales: true,
-  quietHours: { enabled: false, start: '22:00', end: '08:00' },
-};
+import { DEFAULT_PREFERENCES, isAdminEmail, newUserFields } from '@/lib/user-defaults';
+import { cleanString, readUid, noStore } from '@/lib/api-utils';
 
 const VALID_DIGEST_FREQUENCIES = ['per-episode', 'daily', 'weekly'];
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
+const MAX_TIMEZONE_LENGTH = 64;
+
+function displayNameOf(value) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 200) : null;
+}
+
 async function handleUpsert(req, res) {
-  const { firebaseUid, email, displayName, photoURL } = req.body || {};
+  const body = req.body || {};
+  const firebaseUid = readUid(body.firebaseUid);
+  const email = cleanString(body.email, 320);
   if (!firebaseUid || !email) {
     return res.status(400).json({ message: 'firebaseUid and email are required' });
   }
 
   const users = await getUsers();
   const now = new Date();
-  await users.updateOne(
-    { firebaseUid },
-    {
-      $set: {
-        email,
-        displayName: displayName || null,
-        photoURL: photoURL || null,
-        isAdmin: ADMIN_EMAILS.includes(email),
-        updatedAt: now,
-        lastLoginAt: now,
-      },
-      $setOnInsert: {
-        firebaseUid,
-        preferences: DEFAULT_PREFERENCES,
-        stats: { emailsSent: 0, lastNotifiedAt: null },
-        createdAt: now,
-      },
+  const update = {
+    $set: {
+      email,
+      displayName: displayNameOf(body.displayName),
+      photoURL: cleanString(body.photoURL, 2000),
+      isAdmin: isAdminEmail(email),
+      updatedAt: now,
+      lastLoginAt: now,
     },
-    { upsert: true },
-  );
+    $setOnInsert: { firebaseUid, ...newUserFields(now) },
+  };
+  const options = { upsert: true, returnDocument: 'after' };
 
-  // Backfill new pref fields for users created before they existed.
-  await users.updateOne(
-    { firebaseUid, 'preferences.notifyFinales': { $exists: false } },
-    { $set: { 'preferences.notifyFinales': DEFAULT_PREFERENCES.notifyFinales } },
-  );
-  await users.updateOne(
-    { firebaseUid, 'preferences.quietHours': { $exists: false } },
-    { $set: { 'preferences.quietHours': DEFAULT_PREFERENCES.quietHours } },
-  );
+  let user;
+  try {
+    user = await users.findOneAndUpdate({ firebaseUid }, update, options);
+  } catch (err) {
+    if (err?.code !== 11000) throw err;
+    if (err.keyPattern?.email) {
+      return res.status(409).json({ message: 'This email is already linked to another account' });
+    }
+    // Two first sign-ins raced on the unique firebaseUid index.
+    user = await users.findOneAndUpdate({ firebaseUid }, update, options);
+  }
 
-  const user = await users.findOne({ firebaseUid });
-  res.status(200).json({ user });
+  // Backfill preference fields for users created before they existed.
+  const backfill = {};
+  if (user.preferences?.notifyFinales === undefined) {
+    backfill['preferences.notifyFinales'] = DEFAULT_PREFERENCES.notifyFinales;
+  }
+  if (user.preferences?.quietHours === undefined) {
+    backfill['preferences.quietHours'] = DEFAULT_PREFERENCES.quietHours;
+  }
+  if (Object.keys(backfill).length > 0) {
+    user = await users.findOneAndUpdate({ firebaseUid }, { $set: backfill }, { returnDocument: 'after' });
+  }
+
+  return res.status(200).json({ user });
 }
 
 async function handleGet(req, res) {
-  const { firebaseUid } = req.query;
-  if (!firebaseUid || typeof firebaseUid !== 'string') {
+  const firebaseUid = readUid(req.query.firebaseUid);
+  if (!firebaseUid) {
     return res.status(400).json({ message: 'firebaseUid query param required' });
   }
   const users = await getUsers();
@@ -77,15 +78,17 @@ async function handleGet(req, res) {
     ...prefs,
     quietHours: { ...DEFAULT_PREFERENCES.quietHours, ...(prefs.quietHours || {}) },
   };
-  res.status(200).json({ user: { ...user, preferences: merged } });
+  return res.status(200).json({ user: { ...user, preferences: merged } });
 }
 
 async function handlePatch(req, res) {
-  const { firebaseUid, preferences } = req.body || {};
+  const body = req.body || {};
+  const firebaseUid = readUid(body.firebaseUid);
+  const { preferences } = body;
   if (!firebaseUid) {
     return res.status(400).json({ message: 'firebaseUid is required' });
   }
-  if (!preferences || typeof preferences !== 'object') {
+  if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
     return res.status(400).json({ message: 'preferences object is required' });
   }
 
@@ -103,6 +106,9 @@ async function handlePatch(req, res) {
     updates['preferences.preferredNotificationTime'] = preferences.preferredNotificationTime;
   }
   if (typeof preferences.timezone === 'string' && preferences.timezone.length > 0) {
+    if (preferences.timezone.length > MAX_TIMEZONE_LENGTH) {
+      return res.status(400).json({ message: 'timezone is not valid' });
+    }
     updates['preferences.timezone'] = preferences.timezone;
   }
   if (typeof preferences.digestFrequency === 'string') {
@@ -146,17 +152,19 @@ async function handlePatch(req, res) {
   if (!result) {
     return res.status(404).json({ message: 'User not found' });
   }
-  res.status(200).json({ user: result });
+  return res.status(200).json({ user: result });
 }
 
 export default async function handler(req, res) {
+  noStore(res);
   try {
-    if (req.method === 'POST') return handleUpsert(req, res);
-    if (req.method === 'GET') return handleGet(req, res);
-    if (req.method === 'PATCH') return handlePatch(req, res);
+    if (req.method === 'POST') return await handleUpsert(req, res);
+    if (req.method === 'GET') return await handleGet(req, res);
+    if (req.method === 'PATCH') return await handlePatch(req, res);
+    res.setHeader('Allow', 'GET, POST, PATCH');
     return res.status(405).json({ message: 'Method not allowed' });
   } catch (err) {
     console.error('users/me error:', err);
-    res.status(500).json({ message: 'Internal error' });
+    return res.status(500).json({ message: 'Internal error' });
   }
 }

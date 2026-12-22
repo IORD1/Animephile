@@ -1,41 +1,32 @@
-import { getAnimes } from '@/lib/db/collections';
-import { getAnimeById } from '@/lib/jikan';
-import { jikanToAnimeDoc } from '@/lib/anime-utils';
+import { loadAnime } from '@/lib/anime-store';
+import { parseId, cachePublic, noStore, sendUpstreamError } from '@/lib/api-utils';
+
+// Waits on Jikan (bounded) when its copy is missing or stale.
+export const config = { maxDuration: 30 };
 
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
     return res.status(405).json({ message: 'Method not allowed' });
   }
 
-  const malId = parseInt(req.query.malId, 10);
-  if (Number.isNaN(malId)) {
-    return res.status(400).json({ message: 'malId must be an integer' });
+  const malId = parseId(req.query.malId);
+  if (!malId) {
+    return res.status(400).json({ message: 'malId must be a positive integer' });
   }
 
   try {
-    const animes = await getAnimes();
-    let anime = await animes.findOne({ malId });
-
-    if (!anime) {
-      let item;
-      try {
-        item = await getAnimeById(malId);
-      } catch (err) {
-        return res.status(404).json({ message: 'Anime not found on Jikan' });
-      }
-      const doc = jikanToAnimeDoc(item);
-      const now = new Date();
-      await animes.updateOne(
-        { malId },
-        { $set: { ...doc, refreshedAt: now }, $setOnInsert: { cachedAt: now } },
-        { upsert: true }
-      );
-      anime = await animes.findOne({ malId });
-    }
-
-    res.status(200).json({ anime });
+    const { anime, stale } = await loadAnime(malId);
+    // A copy that could not be refreshed is only held briefly, so the fresh
+    // one shows up soon after Jikan is reachable again.
+    cachePublic(res, stale ? { browser: 0, cdn: 60, swr: 300 } : undefined);
+    return res.status(200).json({ anime });
   } catch (err) {
+    if (err?.name === 'JikanError') {
+      return sendUpstreamError(res, err, 'Anime');
+    }
     console.error(`anime/${malId} failed:`, err);
-    res.status(500).json({ message: 'Failed to load anime' });
+    noStore(res);
+    return res.status(500).json({ message: 'Failed to load anime' });
   }
 }

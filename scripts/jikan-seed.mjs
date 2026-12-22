@@ -8,7 +8,7 @@ if (!uri) {
   process.exit(1);
 }
 
-const JIKAN_BASE = 'https://api.jikan.moe/v4';
+const JIKAN_BASE = (process.env.JIKAN_BASE_URL || 'https://api.jikan.moe/v4').replace(/\/+$/, '');
 const REQUEST_DELAY_MS = 400; // ~2.5 req/sec; Jikan caps at 3/sec
 const TOP_PAGES = parseInt(process.env.JIKAN_SEED_TOP_PAGES, 10) || 20; // 25/page → 500 anime
 const RETRY_LIMIT = 3;
@@ -31,6 +31,14 @@ async function jikanFetch(path, attempt = 1) {
   return res.json();
 }
 
+// Keep in sync with isAdultEntry in src/lib/anime-utils.js.
+function isAdultEntry(item) {
+  if (typeof item?.rating === 'string' && /^Rx\b/i.test(item.rating)) return true;
+  const names = [...(item?.genres || []), ...(item?.explicit_genres || [])].map((g) => g?.name);
+  return names.includes('Hentai');
+}
+
+// Keep in sync with jikanToAnimeDoc in src/lib/anime-utils.js.
 function jikanToAnimeDoc(item) {
   return {
     malId: item.mal_id,
@@ -63,7 +71,7 @@ async function upsertMany(animes, items) {
   let inserted = 0;
   let updated = 0;
   for (const item of items) {
-    if (typeof item?.mal_id !== 'number') continue;
+    if (typeof item?.mal_id !== 'number' || isAdultEntry(item)) continue;
     const doc = jikanToAnimeDoc(item);
     const result = await animes.updateOne(
       { malId: doc.malId },
@@ -107,17 +115,17 @@ async function main() {
   try {
     console.log('top anime');
     for (let page = 1; page <= TOP_PAGES; page += 1) {
-      await pull(`page ${page}/${TOP_PAGES}`, `/top/anime?page=${page}`, animes, totals);
+      await pull(`page ${page}/${TOP_PAGES}`, `/top/anime?sfw=true&page=${page}`, animes, totals);
     }
 
     console.log('\ncurrent + upcoming seasons');
-    await pull('seasons/now',      '/seasons/now',      animes, totals);
-    await pull('seasons/upcoming', '/seasons/upcoming', animes, totals);
+    await pull('seasons/now',      '/seasons/now?sfw=true',      animes, totals);
+    await pull('seasons/upcoming', '/seasons/upcoming?sfw=true', animes, totals);
 
     console.log('\ntoday + week');
     const days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
     for (const day of days) {
-      await pull(`schedules/${day}`, `/schedules/${day}`, animes, totals);
+      await pull(`schedules/${day}`, `/schedules?filter=${day}&sfw=true`, animes, totals);
     }
 
     const ms = Date.now() - t0;

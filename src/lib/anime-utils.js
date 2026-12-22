@@ -28,6 +28,16 @@ export function sortByScore(items) {
   });
 }
 
+// MyAnimeList marks adult-only entries with the "Rx - Hentai" rating and the
+// Hentai genre. List data shown to everyone leaves these out.
+export function isAdultEntry(item) {
+  if (!item) return false;
+  if (typeof item.rating === 'string' && /^Rx\b/i.test(item.rating)) return true;
+  const names = [...(item.genres || []), ...(item.explicit_genres || [])]
+    .map((g) => (typeof g === 'string' ? g : g?.name));
+  return names.includes('Hentai');
+}
+
 export function jikanToMangaDoc(item) {
   return {
     malId: item.mal_id,

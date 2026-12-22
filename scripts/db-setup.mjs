@@ -196,6 +196,7 @@ const collections = [
     indexes: [
       { keys: { malId: 1 }, options: { unique: true, name: 'malId_unique' } },
       { keys: { airing: 1 }, options: { name: 'airing_idx' } },
+      { keys: { score: -1, malId: 1 }, options: { name: 'score_rank' } },
       {
         keys: { title: 'text', titleEnglish: 'text', titleJapanese: 'text', synopsis: 'text' },
         options: {

@@ -1,26 +1,32 @@
 import { MongoClient } from 'mongodb';
 
-const uri = process.env.MONGO_CONNECTION_URL;
 const dbName = process.env.MONGO_DB_NAME || 'animephile';
 
-if (!uri) {
-  throw new Error('MONGO_CONNECTION_URL is not set');
-}
+const OPTIONS = {
+  maxPoolSize: 10,
+  serverSelectionTimeoutMS: 8000,
+};
 
-let clientPromise;
+// One client per server instance. Kept on globalThis so dev hot reloads and
+// every API route bundle share it.
+const store = globalThis;
 
-if (process.env.NODE_ENV === 'development') {
-  if (!global._mongoClientPromise) {
-    global._mongoClientPromise = new MongoClient(uri).connect();
+function connect() {
+  const uri = process.env.MONGO_CONNECTION_URL;
+  if (!uri) {
+    throw new Error('MONGO_CONNECTION_URL is not set');
   }
-  clientPromise = global._mongoClientPromise;
-} else {
-  clientPromise = new MongoClient(uri).connect();
+  if (!store._mongoClientPromise) {
+    store._mongoClientPromise = new MongoClient(uri, OPTIONS).connect().catch((err) => {
+      // Don't keep a failed connection attempt: the next request tries again.
+      store._mongoClientPromise = null;
+      throw err;
+    });
+  }
+  return store._mongoClientPromise;
 }
 
 export async function getDb() {
-  const client = await clientPromise;
+  const client = await connect();
   return client.db(dbName);
 }
-
-export default clientPromise;

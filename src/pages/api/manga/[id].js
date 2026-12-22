@@ -1,41 +1,30 @@
-import { getMangas } from '@/lib/db/collections';
-import { getMangaById } from '@/lib/jikan';
-import { jikanToMangaDoc } from '@/lib/anime-utils';
+import { loadManga } from '@/lib/anime-store';
+import { parseId, cachePublic, noStore, sendUpstreamError } from '@/lib/api-utils';
+
+// Waits on Jikan (bounded) when its copy is missing or stale.
+export const config = { maxDuration: 30 };
 
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
     return res.status(405).json({ message: 'Method not allowed' });
   }
 
-  const malId = parseInt(req.query.id, 10);
-  if (Number.isNaN(malId)) {
-    return res.status(400).json({ message: 'id must be an integer' });
+  const malId = parseId(req.query.id);
+  if (!malId) {
+    return res.status(400).json({ message: 'id must be a positive integer' });
   }
 
   try {
-    const mangas = await getMangas();
-    let manga = await mangas.findOne({ malId });
-
-    if (!manga) {
-      let item;
-      try {
-        item = await getMangaById(malId);
-      } catch (err) {
-        return res.status(404).json({ message: 'Manga not found on Jikan' });
-      }
-      const doc = jikanToMangaDoc(item);
-      const now = new Date();
-      await mangas.updateOne(
-        { malId },
-        { $set: { ...doc, refreshedAt: now }, $setOnInsert: { cachedAt: now } },
-        { upsert: true },
-      );
-      manga = await mangas.findOne({ malId });
-    }
-
-    res.status(200).json({ manga });
+    const manga = await loadManga(malId);
+    cachePublic(res);
+    return res.status(200).json({ manga });
   } catch (err) {
+    if (err?.name === 'JikanError') {
+      return sendUpstreamError(res, err, 'Manga');
+    }
     console.error(`manga/${malId} failed:`, err);
-    res.status(500).json({ message: 'Failed to load manga' });
+    noStore(res);
+    return res.status(500).json({ message: 'Failed to load manga' });
   }
 }

@@ -1,93 +1,112 @@
 import { getUsers, getSubscriptions, getAnimes } from '@/lib/db/collections';
-import { jikanToAnimeDoc } from '@/lib/anime-utils';
-
-const ADMIN_EMAILS = (process.env.NEXT_PUBLIC_ADMIN_EMAILS || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
-
-const DEFAULT_PREFERENCES = {
-  muted: false,
-  preferredNotificationTime: '09:00',
-  timezone: 'Asia/Kolkata',
-  digestFrequency: 'per-episode',
-};
+import { isAdminEmail, newUserFields } from '@/lib/user-defaults';
+import { ensureAnimeCached } from '@/lib/anime-store';
+import { cleanString, readUid, parseId, noStore } from '@/lib/api-utils';
 
 async function upsertUser(firebaseUid, email) {
   const users = await getUsers();
   const now = new Date();
-  await users.updateOne(
+  return users.findOneAndUpdate(
     { firebaseUid },
     {
       $set: {
         email,
         updatedAt: now,
         lastLoginAt: now,
-        isAdmin: ADMIN_EMAILS.includes(email),
+        isAdmin: isAdminEmail(email),
       },
       $setOnInsert: {
         firebaseUid,
         displayName: null,
         photoURL: null,
-        preferences: DEFAULT_PREFERENCES,
-        stats: { emailsSent: 0, lastNotifiedAt: null },
-        createdAt: now,
+        ...newUserFields(now),
       },
     },
-    { upsert: true }
+    { upsert: true, returnDocument: 'after' },
   );
-  return users.findOne({ firebaseUid });
 }
 
 async function handleList(req, res) {
-  const { firebaseUid } = req.query;
-  if (!firebaseUid || typeof firebaseUid !== 'string') {
+  const firebaseUid = readUid(req.query.firebaseUid);
+  if (!firebaseUid) {
     return res.status(400).json({ message: 'firebaseUid query param required' });
   }
 
   const users = await getUsers();
-  const user = await users.findOne({ firebaseUid });
+  const user = await users.findOne({ firebaseUid }, { projection: { _id: 1 } });
   if (!user) {
     return res.status(200).json({ subscriptions: [] });
   }
 
   const subscriptions = await getSubscriptions();
-  const docs = await subscriptions
-    .aggregate([
-      { $match: { userId: user._id } },
-      { $sort: { createdAt: -1 } },
-      {
-        $lookup: {
-          from: 'animes',
-          localField: 'malId',
-          foreignField: 'malId',
-          as: 'animeDocs',
-        },
-      },
-      {
-        $addFields: {
-          anime: {
-            $cond: [
-              { $gt: [{ $size: '$animeDocs' }, 0] },
-              { $arrayElemAt: ['$animeDocs', 0] },
-              null,
-            ],
-          },
-        },
-      },
-      {
-        $project: {
-          animeDocs: 0,
-          'anime.rawJikan': 0,
-        },
-      },
-    ])
-    .toArray();
+  const subs = await subscriptions.find({ userId: user._id }).sort({ createdAt: -1 }).toArray();
 
-  res.status(200).json({ subscriptions: docs });
+  // Attach each followed anime, minus the bulky upstream payload.
+  const animeById = new Map();
+  if (subs.length > 0) {
+    const animes = await getAnimes();
+    const docs = await animes
+      .find(
+        { malId: { $in: [...new Set(subs.map((s) => s.malId))] } },
+        { projection: { rawJikan: 0, refreshAttemptAt: 0 } },
+      )
+      .toArray();
+    for (const doc of docs) animeById.set(doc.malId, doc);
+  }
+
+  return res.status(200).json({
+    subscriptions: subs.map((s) => ({ ...s, anime: animeById.get(s.malId) || null })),
+  });
+}
+
+async function handleCreate(req, res) {
+  const body = req.body || {};
+  const firebaseUid = readUid(body.firebaseUid);
+  const email = cleanString(body.email, 320);
+  const malId = parseId(typeof body.malId === 'number' ? body.malId : String(body.malId ?? ''));
+  const animeTitle = cleanString(body.animeTitle, 500);
+
+  if (!firebaseUid || !email || !malId || !animeTitle) {
+    return res
+      .status(400)
+      .json({ message: 'firebaseUid, email, malId, animeTitle are required' });
+  }
+
+  const user = await upsertUser(firebaseUid, email);
+  const subscriptions = await getSubscriptions();
+
+  let added = false;
+  let alreadySubscribed = false;
+
+  try {
+    await subscriptions.insertOne({
+      userId: user._id,
+      malId,
+      animeTitle,
+      createdAt: new Date(),
+      lastNotifiedEpisodeKey: null,
+      lastNotifiedAt: null,
+    });
+    added = true;
+  } catch (err) {
+    if (err?.code !== 11000) throw err;
+    alreadySubscribed = true;
+  }
+
+  // The catalog entry comes from our own Jikan data, never from the request
+  // body: anything a client sends here would be shown to every other visitor.
+  try {
+    await ensureAnimeCached(malId);
+  } catch (err) {
+    console.error(`could not cache anime ${malId} for a new follow:`, err.message);
+  }
+
+  return res.status(200).json({ added, alreadySubscribed });
 }
 
 export default async function handler(req, res) {
+  noStore(res);
+
   if (req.method === 'GET') {
     try {
       return await handleList(req, res);
@@ -98,59 +117,14 @@ export default async function handler(req, res) {
   }
 
   if (req.method !== 'POST') {
+    res.setHeader('Allow', 'GET, POST');
     return res.status(405).json({ message: 'Method not allowed' });
   }
 
-  const { firebaseUid, email, malId, animeTitle, animeData } = req.body || {};
-
-  if (!firebaseUid || !email || !malId || !animeTitle) {
-    return res
-      .status(400)
-      .json({ message: 'firebaseUid, email, malId, animeTitle are required' });
-  }
-
   try {
-    const user = await upsertUser(firebaseUid, email);
-    const subscriptions = await getSubscriptions();
-    const now = new Date();
-
-    let added = false;
-    let alreadySubscribed = false;
-
-    try {
-      await subscriptions.insertOne({
-        userId: user._id,
-        malId: parseInt(malId, 10),
-        animeTitle,
-        createdAt: now,
-        lastNotifiedEpisodeKey: null,
-        lastNotifiedAt: null,
-      });
-      added = true;
-    } catch (err) {
-      if (err.code === 11000) {
-        alreadySubscribed = true;
-      } else {
-        throw err;
-      }
-    }
-
-    if (animeData && animeData.mal_id) {
-      const animes = await getAnimes();
-      const doc = jikanToAnimeDoc(animeData);
-      await animes.updateOne(
-        { malId: doc.malId },
-        {
-          $set: { ...doc, refreshedAt: now },
-          $setOnInsert: { cachedAt: now },
-        },
-        { upsert: true }
-      );
-    }
-
-    res.status(200).json({ added, alreadySubscribed });
+    return await handleCreate(req, res);
   } catch (err) {
     console.error('subscription failed:', err);
-    res.status(500).json({ message: 'Failed to create subscription' });
+    return res.status(500).json({ message: 'Failed to create subscription' });
   }
 }
